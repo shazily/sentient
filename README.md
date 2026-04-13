@@ -62,8 +62,6 @@ Do not start a second n8n unless you intend to. Point **`N8N_WEBHOOK_*`** env va
 
 3. On GitHub: **Releases → Draft a new release**, pick the tag, publish (or use `gh release create v1.1.0 --generate-notes` if the GitHub CLI is authenticated).
 
-The agent environment cannot push to your GitHub account without your credentials; run the push and release steps locally or in CI.
-
 ## Verify and automation scripts
 
 - **`scripts/verify-mvp-slim-stack.ps1`** — health, connectors, poll behavior.
@@ -79,4 +77,4 @@ The agent environment cannot push to your GitHub account without your credential
 
 ## License
 
-Align with your organization’s policy. If you track the upstream [shazily/sentient](https://github.com/shazily/sentient) repository, use the same **GPL-3.0** license file there for consistency.
+This project is licensed under the **GNU General Public License v3.0** — see the `LICENSE` file in this repository.
