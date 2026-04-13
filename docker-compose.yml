@@ -1,0 +1,104 @@
+services:
+  db:
+    image: postgres:16-alpine
+    command: ["postgres", "-p", "55435"]
+    environment:
+      POSTGRES_DB: sentient
+      POSTGRES_USER: sentient
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mvp_local_postgres_only}
+    ports:
+      - "55435:55435"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentient -d sentient -p 55435"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  api:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-mvp_local_postgres_only}@db:55435/sentient
+      SECRET_KEY: ${SECRET_KEY}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      # Owner Setup login (see .env.example). When set without ADMIN_TOKEN, /setup requires this username/password.
+      OPERATOR_USERNAME: ${OPERATOR_USERNAME:-}
+      OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
+      OPERATOR_PASSWORD_HASH: ${OPERATOR_PASSWORD_HASH:-}
+      FRONTEND_URL: http://localhost:5174
+      REDIS_URL: ${REDIS_URL:-}
+      QDRANT_URL: ${QDRANT_URL:-}
+      OLLAMA_URL: ${OLLAMA_URL:-}
+      INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
+      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
+      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
+      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
+      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
+      AUTO_POLL_ENABLED: ${AUTO_POLL_ENABLED:-1}
+      AUTO_POLL_TICK_SECONDS: ${AUTO_POLL_TICK_SECONDS:-120}
+      # Defaults: Setup is gated; sign in at /setup/login (seed admin below). Override with USER_AUTH_ENABLED=0 to disable accounts.
+      USER_AUTH_ENABLED: ${USER_AUTH_ENABLED:-1}
+      MVP_SEED_ADMIN_EMAIL: ${MVP_SEED_ADMIN_EMAIL:-admin@mvp.local}
+      # Set in `.env` for a first-boot admin; leave unset to skip seeding (see README).
+      MVP_SEED_ADMIN_PASSWORD: ${MVP_SEED_ADMIN_PASSWORD:-}
+      MVP_SEED_ADMIN_ROTATE_PASSWORD: ${MVP_SEED_ADMIN_ROTATE_PASSWORD:-}
+      MVP_AUTH_LOCAL_EMAIL_DOMAIN: ${MVP_AUTH_LOCAL_EMAIL_DOMAIN:-}
+      MVP_ALLOW_OPEN_SETUP: ${MVP_ALLOW_OPEN_SETUP:-}
+      # Google Sheet row append: Apps Script web app URL (POST JSON). See .env.example.
+      ACCESS_REQUEST_SHEET_WEBHOOK_URL: ${ACCESS_REQUEST_SHEET_WEBHOOK_URL:-}
+      ACCESS_REQUEST_SHEET_WEBHOOK_SECRET: ${ACCESS_REQUEST_SHEET_WEBHOOK_SECRET:-}
+    ports:
+      - "3066:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Optional async poll → n8n (host 6381 avoids common 6379 conflicts). Enable: docker compose --profile async up -d
+  redis:
+    profiles: ["async"]
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    ports:
+      - "6381:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+
+  worker:
+    profiles: ["async"]
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-mvp_local_postgres_only}@db:55435/sentient
+      REDIS_URL: redis://redis:6379/0
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
+      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
+      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
+      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
+      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
+    command: ["rq", "worker", "--url", "redis://redis:6379/0", "ingest"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Production UI: `npm run build` + nginx (not Vite dev). Deploy with scripts/deploy-stack.ps1 so CACHEBUST refreshes the bundle.
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        CACHEBUST: ${CACHEBUST:-0}
+        VITE_APP_VERSION: ${VITE_APP_VERSION:-1.1.0}
+        VITE_SHOW_SETUP_ENTRY: ${VITE_SHOW_SETUP_ENTRY:-true}
+        VITE_LINKEDIN_URL: ${VITE_LINKEDIN_URL:-}
+        VITE_SITE_CREDIT: ${VITE_SITE_CREDIT:-}
+        # Utterances blog comments: GitHub owner/repo (Issues enabled). Example: myorg/sentient-blog-comments
+        VITE_UTTERANCES_REPO: ${VITE_UTTERANCES_REPO:-}
+        VITE_BLOG_AUTHOR_NAME: ${VITE_BLOG_AUTHOR_NAME:-}
+    ports:
+      - "5174:80"
+    depends_on:
+      - api

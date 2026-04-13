@@ -1,0 +1,144 @@
+# Full MVP stack (Redis, Qdrant, Ollama, API, worker, web) — host ports avoid main Sentient + slim MVP.
+# Optional bundled n8n: only if you do NOT already run n8n elsewhere.
+#   docker compose -f docker-compose.full.yml --env-file .env --profile bundled-n8n up -d --build
+# Default (no second n8n): point N8N_WEBHOOK_* at your existing n8n (see README "Existing n8n").
+# Usage from e:\Sentient\MVP:
+#   docker compose -f docker-compose.full.yml --env-file .env up -d --build
+# See SENTIENT_MVP_FINAL_CURSOR_PROMPT.md "Port coexistence" for defaults.
+
+name: sentient-mvp-full
+
+volumes:
+  postgres_data:
+  redis_data:
+  n8n_data:
+  qdrant_data:
+  ollama_data:
+
+networks:
+  mvp_stack_net:
+    driver: bridge
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: sentient
+      POSTGRES_USER: sentient
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentient_dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${MVP_POSTGRES_PUBLISH_PORT:-55436}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sentient -d sentient"]
+      interval: 10s
+      retries: 5
+    networks: [mvp_stack_net]
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    ports:
+      - "${MVP_REDIS_PUBLISH_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      retries: 5
+    networks: [mvp_stack_net]
+
+  n8n:
+    profiles: ["bundled-n8n"]
+    # Pinned so CLI import + publish:workflow match workflow-history behavior (avoid :latest drift).
+    image: n8nio/n8n:1.74.0
+    ports:
+      - "${MVP_N8N_PUBLISH_PORT:-5679}:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n_workflows:/files/workflows:ro
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD:-changeme}
+      WEBHOOK_URL: http://localhost:${MVP_N8N_PUBLISH_PORT:-5679}
+      # Used by RSS workflow HTTP node header (must match API INGEST_WEBHOOK_SECRET)
+      INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
+    depends_on:
+      - db
+    networks: [mvp_stack_net]
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    ports:
+      - "${MVP_QDRANT_PUBLISH_PORT:-6334}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks: [mvp_stack_net]
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "${MVP_OLLAMA_PUBLISH_PORT:-11435}:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    networks: [mvp_stack_net]
+
+  api:
+    build: ./backend
+    ports:
+      - "${MVP_API_PUBLISH_PORT:-3080}:8000"
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:5432/sentient
+      REDIS_URL: redis://redis:6379/0
+      QDRANT_URL: http://qdrant:6333
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      # Webhook base URLs: set explicitly. With --profile bundled-n8n use http://n8n:5678/webhook/...
+      # With your own n8n, use a URL reachable from this container (e.g. host.docker.internal + host port).
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
+      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
+      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
+      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
+      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5175}
+      SECRET_KEY: ${SECRET_KEY}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [mvp_stack_net]
+
+  worker:
+    build: ./backend
+    depends_on:
+      - redis
+      - db
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:5432/sentient
+      REDIS_URL: redis://redis:6379/0
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
+      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
+      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
+      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
+      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+    command: ["rq", "worker", "--url", "redis://redis:6379/0", "ingest"]
+    networks: [mvp_stack_net]
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        CACHEBUST: ${CACHEBUST:-0}
+        VITE_APP_VERSION: ${VITE_APP_VERSION:-1.1.0}
+    ports:
+      - "${MVP_WEB_PUBLISH_PORT:-5175}:80"
+    depends_on:
+      - api
+    networks: [mvp_stack_net]
