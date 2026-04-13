@@ -11,7 +11,7 @@ Dockerized research stack: **FastAPI** backend, **React** static UI (nginx), **P
 Three services: Postgres, API, static web (no Redis/n8n/Qdrant in the default compose file).
 
 1. Copy `.env.example` to `.env` and set at least **`SECRET_KEY`** and **`ENCRYPTION_KEY`** (see comments in `.env.example`).
-2. Optionally set **`POSTGRES_PASSWORD`** (must stay in sync with how you construct `DATABASE_URL` if you override it). The default in `docker-compose.yml` is a **local-only placeholder**, not a production secret.
+2. Optionally set **`POSTGRES_PASSWORD`** (compose wires `DATABASE_URL` from the same variable). The default matches the historical local-dev value so existing named volumes keep working; **set a strong value for any shared or production deployment**.
 3. Optionally set **`MVP_SEED_ADMIN_PASSWORD`** (and `MVP_SEED_ADMIN_EMAIL`) so the API can create a first admin user on boot. If unset, no seed password is applied from compose.
 4. Run:
 

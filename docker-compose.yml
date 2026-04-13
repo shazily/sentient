@@ -5,7 +5,8 @@ services:
     environment:
       POSTGRES_DB: sentient
       POSTGRES_USER: sentient
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mvp_local_postgres_only}
+      # Default matches historical MVP compose; override in `.env` for anything beyond local dev.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentient_dev}
     ports:
       - "55435:55435"
     healthcheck:
@@ -16,7 +17,7 @@ services:
   api:
     build: ./backend
     environment:
-      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-mvp_local_postgres_only}@db:55435/sentient
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:55435/sentient
       SECRET_KEY: ${SECRET_KEY}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
@@ -69,7 +70,7 @@ services:
     profiles: ["async"]
     build: ./backend
     environment:
-      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-mvp_local_postgres_only}@db:55435/sentient
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:55435/sentient
       REDIS_URL: redis://redis:6379/0
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
