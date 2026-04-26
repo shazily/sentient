@@ -15,9 +15,24 @@ from services.embeddings import get_embedding
 from services.vector_store import upsert_signal
 
 
-def naive_utc(dt: datetime | None) -> datetime | None:
+def naive_utc(dt: datetime | str | None) -> datetime | None:
     """Postgres TIMESTAMP WITHOUT TIME ZONE; align with webhook behavior."""
-    if dt is None:
+    if dt is None or dt == "":
+        return None
+    if isinstance(dt, str):
+        s = dt.strip()
+        if not s:
+            return None
+        trials = (
+            ("%Y%m%dT%H%M%S", min(15, len(s))),
+            ("%Y-%m-%d %H:%M:%S", min(19, len(s))),
+            ("%Y-%m-%d", min(10, len(s))),
+        )
+        for fmt, n in trials:
+            try:
+                return datetime.strptime(s[:n], fmt)
+            except ValueError:
+                continue
         return None
     if dt.tzinfo is not None:
         return dt.astimezone(UTC).replace(tzinfo=None)
@@ -37,8 +52,15 @@ async def insert_signal_from_ingest(
     body: str,
     url: str | None,
     author: str | None,
-    published_at: datetime | None,
+    published_at: datetime | str | None,
     matched_keywords: list[str],
+    classification_framework: str | None = None,
+    classification_code: str | None = None,
+    classification_label: str | None = None,
+    confidence: str | None = None,
+    reasoning: str | None = None,
+    classified: bool = False,
+    classified_by_model: str | None = None,
 ) -> tuple[str, str | None]:
     """
     Insert one signal if fingerprint is new.
@@ -59,6 +81,13 @@ async def insert_signal_from_ingest(
         published_at=naive_utc(published_at),
         matched_keywords=json.dumps(matched_keywords),
         fingerprint=fp,
+        classification_framework=(classification_framework or "general")[:120],
+        classification_code=(classification_code or None),
+        classification_label=(classification_label or None),
+        confidence=confidence,
+        reasoning=reasoning,
+        classified=classified,
+        classified_by_model=classified_by_model,
     )
     session.add(sig)
     await session.commit()

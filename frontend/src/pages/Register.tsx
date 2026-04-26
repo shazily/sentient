@@ -25,6 +25,10 @@ export function Register() {
   );
 
   const [email, setEmail] = useState("");
+  const [username, setUsername] = useState("");
+  const [firstName, setFirstName] = useState("");
+  const [lastName, setLastName] = useState("");
+  const [organization, setOrganization] = useState("");
   const [password, setPassword] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -49,7 +53,14 @@ export function Register() {
     }
     setBusy(true);
     try {
-      const res = await apiPost<{ access_token?: string }>("/api/auth/register", { email: email.trim(), password });
+      const res = await apiPost<{ access_token?: string }>("/api/auth/register", {
+        email: email.trim(),
+        username: username.trim(),
+        first_name: firstName.trim(),
+        last_name: lastName.trim(),
+        organization: organization.trim(),
+        password,
+      });
       const tok = typeof res.access_token === "string" ? res.access_token : "";
       if (!tok) {
         setErr("Unexpected response from server.");
@@ -74,7 +85,14 @@ export function Register() {
     }
     setBusy(true);
     try {
-      const res = await apiPost<{ access_token?: string }>("/api/auth/register-invite", { token: inviteToken, password });
+      const res = await apiPost<{ access_token?: string }>("/api/auth/register-invite", {
+        token: inviteToken,
+        username: username.trim(),
+        first_name: firstName.trim(),
+        last_name: lastName.trim(),
+        organization: organization.trim(),
+        password,
+      });
       const tok = typeof res.access_token === "string" ? res.access_token : "";
       if (!tok) {
         setErr("Unexpected response from server.");
@@ -148,6 +166,57 @@ export function Register() {
               </div>
             </label>
             <label className="field auth-field">
+              <span className="field-lbl">Username</span>
+              <div className="inp-wrap">
+                <input
+                  className="the-input auth-field-input"
+                  autoComplete="username"
+                  placeholder="your.username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+            </label>
+            <div className="premium-form-row2">
+              <label className="field auth-field">
+                <span className="field-lbl">First name</span>
+                <div className="inp-wrap">
+                  <input
+                    className="the-input auth-field-input"
+                    autoComplete="given-name"
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    disabled={busy}
+                  />
+                </div>
+              </label>
+              <label className="field auth-field">
+                <span className="field-lbl">Last name</span>
+                <div className="inp-wrap">
+                  <input
+                    className="the-input auth-field-input"
+                    autoComplete="family-name"
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    disabled={busy}
+                  />
+                </div>
+              </label>
+            </div>
+            <label className="field auth-field">
+              <span className="field-lbl">Organization (optional)</span>
+              <div className="inp-wrap">
+                <input
+                  className="the-input auth-field-input"
+                  autoComplete="organization"
+                  value={organization}
+                  onChange={(e) => setOrganization(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+            </label>
+            <label className="field auth-field">
               <span className="field-lbl">Password</span>
               <div className="inp-wrap">
                 <input
@@ -176,7 +245,11 @@ export function Register() {
               </p>
             ) : null}
             <div className="auth-actions">
-              <button type="submit" className="btn-primary" disabled={busy || password.length < 8}>
+              <button
+                type="submit"
+                className="btn-primary"
+                disabled={busy || !username.trim() || !firstName.trim() || !lastName.trim() || password.length < 8}
+              >
                 {busy ? "Creating account…" : "Activate account"}
               </button>
             </div>
@@ -195,6 +268,57 @@ export function Register() {
                 placeholder="you@organization.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+          </label>
+          <label className="field auth-field">
+            <span className="field-lbl">Username</span>
+            <div className="inp-wrap">
+              <input
+                className="the-input auth-field-input"
+                autoComplete="username"
+                placeholder="your.username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                disabled={busy}
+              />
+            </div>
+          </label>
+          <div className="premium-form-row2">
+            <label className="field auth-field">
+              <span className="field-lbl">First name</span>
+              <div className="inp-wrap">
+                <input
+                  className="the-input auth-field-input"
+                  autoComplete="given-name"
+                  value={firstName}
+                  onChange={(e) => setFirstName(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+            </label>
+            <label className="field auth-field">
+              <span className="field-lbl">Last name</span>
+              <div className="inp-wrap">
+                <input
+                  className="the-input auth-field-input"
+                  autoComplete="family-name"
+                  value={lastName}
+                  onChange={(e) => setLastName(e.target.value)}
+                  disabled={busy}
+                />
+              </div>
+            </label>
+          </div>
+          <label className="field auth-field">
+            <span className="field-lbl">Organization (optional)</span>
+            <div className="inp-wrap">
+              <input
+                className="the-input auth-field-input"
+                autoComplete="organization"
+                value={organization}
+                onChange={(e) => setOrganization(e.target.value)}
                 disabled={busy}
               />
             </div>
@@ -228,7 +352,11 @@ export function Register() {
             </p>
           ) : null}
           <div className="auth-actions">
-            <button type="submit" className="btn-primary" disabled={busy || !email.trim() || password.length < 8}>
+            <button
+              type="submit"
+              className="btn-primary"
+              disabled={busy || !email.trim() || !username.trim() || !firstName.trim() || !lastName.trim() || password.length < 8}
+            >
               {busy ? "Creating account…" : "Create account"}
             </button>
           </div>

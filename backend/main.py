@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import sys
 
 from dotenv import load_dotenv
+
+logger = logging.getLogger(__name__)
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -21,15 +25,11 @@ from routes import (
     blog,
     chat,
     connectors,
+    market,
     signals,
     webhooks,
 )
 from services.vector_store import ensure_collection
-
-if not os.getenv("SECRET_KEY"):
-    raise RuntimeError("SECRET_KEY is required")
-if not os.getenv("ENCRYPTION_KEY"):
-    raise RuntimeError("ENCRYPTION_KEY is required")
 
 app = FastAPI(title="SENTIENT MVP")
 
@@ -46,6 +46,7 @@ app.include_router(auth.router)
 app.include_router(admin_providers.router)
 app.include_router(admin_frameworks.router)
 app.include_router(connectors.router)
+app.include_router(market.router)
 app.include_router(chat.router)
 app.include_router(admin_system.router)
 app.include_router(admin_access_requests.router)
@@ -63,8 +64,23 @@ def _auto_poll_env_on() -> bool:
 
 
 @app.on_event("startup")
+async def validate_required_env() -> None:
+    required = ["SECRET_KEY", "ENCRYPTION_KEY", "DATABASE_URL"]
+    missing = [k for k in required if not (os.getenv(k) or "").strip()]
+    if missing:
+        print(f"FATAL: Missing required environment variables: {missing}", flush=True)
+        print("Copy .env.example to .env and fill in the values.", flush=True)
+        sys.exit(1)
+
+
+@app.on_event("startup")
 async def startup() -> None:
     global _auto_poll_task
+    if not (os.getenv("ALPHA_VANTAGE_API_KEY") or "").strip():
+        logger.warning(
+            "ALPHA_VANTAGE_API_KEY is not set. Alpha Vantage REST templates and hosted market data calls are disabled "
+            "until a key is configured."
+        )
     await init_db()
     try:
         await ensure_collection()

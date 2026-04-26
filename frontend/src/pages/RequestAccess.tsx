@@ -154,14 +154,11 @@ export function RequestAccess() {
               Organization & context
             </h2>
             <label className="field auth-field">
-              <span className="field-lbl">
-                Organization <span className="field-req" aria-hidden="true">*</span>
-              </span>
+              <span className="field-lbl">Organization (optional)</span>
               <div className="inp-wrap">
                 <input
                   className="the-input auth-field-input"
                   autoComplete="organization"
-                  required
                   value={organization}
                   onChange={(e) => setOrganization(e.target.value)}
                   disabled={busy}
@@ -231,7 +228,7 @@ export function RequestAccess() {
               type="submit"
               className="btn-primary"
               disabled={
-                busy || !email.trim() || !firstName.trim() || !lastName.trim() || !organization.trim()
+                busy || !email.trim() || !firstName.trim() || !lastName.trim()
               }
             >
               {busy ? "Sending…" : "Submit request"}

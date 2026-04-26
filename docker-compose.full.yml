@@ -1,3 +1,6 @@
+# Deprecated: use the root `docker-compose.yml` for the full stack (db, redis, n8n, qdrant, ollama, api, worker, web).
+# This file is kept temporarily for reference only.
+#
 # Full MVP stack (Redis, Qdrant, Ollama, API, worker, web) — host ports avoid main Sentient + slim MVP.
 # Optional bundled n8n: only if you do NOT already run n8n elsewhere.
 #   docker compose -f docker-compose.full.yml --env-file .env --profile bundled-n8n up -d --build

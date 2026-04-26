@@ -87,8 +87,8 @@ export function ResearchPromoBanner() {
       <div className="rp-access-banner" role="region" aria-label="Account access">
         <div className="rp-access-banner-row">
           <p className="rp-access-banner-line">
-            <span className="rp-access-banner-line-strong">Your sources, retrieved content.</span> Ask against what you ingested from
-            feeds and APIs—not a generic web crawl.
+            <span className="rp-access-banner-line-strong">Source intelligence:</span> Connect any signal, filter the noise, and
+            interrogate your data with traceability.
           </p>
           <div className="rp-access-banner-actions" aria-label="Access actions">
             <button type="button" className="rp-premium-features-btn rp-premium-features-btn--banner" onClick={() => setOpen(true)}>

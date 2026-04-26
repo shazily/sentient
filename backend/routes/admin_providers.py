@@ -3,20 +3,29 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import time
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from crypto import decrypt_secret, encrypt_secret, preview_secret
+from crypto import decrypt_secret
 from database import get_session
-from models import AuditEvent, LLMProviderConfig
+from models import AuditEvent, LLMProviderConfig, User
+from security.admin_auth import has_operator_or_legacy_admin_header
 from security.setup_rbac import require_setup_models_tier
+from security.user_auth import get_optional_user, user_auth_enabled, verify_operator_session_token
 from services.admin_audit import audit_event
 from services.llm.anthropic_provider import AnthropicProvider
 from services.llm.gemini_provider import GeminiProvider
 from services.llm.ollama_provider import OllamaProvider
 from services.llm.openai_provider import OpenAIProvider
+from services.llm_provider_view import (
+    CLOUD_OLLAMA_DEFAULT,
+    LOCAL_OLLAMA_DEFAULT,
+    encrypt_api_key_if_present,
+    resolved_base_url,
+    serialize_provider,
+)
 
 router = APIRouter(prefix="/api/admin/providers", tags=["providers"])
 
@@ -31,18 +40,6 @@ class ProviderIn(BaseModel):
 
 class ReasonIn(BaseModel):
     reason: str | None = None
-
-
-LOCAL_OLLAMA_DEFAULT = "http://host.docker.internal:11434"
-CLOUD_OLLAMA_DEFAULT = "https://ollama.com"
-
-
-def _resolved_base_url(provider_type: str, base_url: str | None) -> str | None:
-    if provider_type in ("ollama", "local_ollama"):
-        return base_url or LOCAL_OLLAMA_DEFAULT
-    if provider_type == "cloud_ollama":
-        return base_url or CLOUD_OLLAMA_DEFAULT
-    return base_url
 
 
 def _provider_instance(cfg: LLMProviderConfig):
@@ -61,35 +58,24 @@ def _provider_instance(cfg: LLMProviderConfig):
             api_key=decrypt_secret(cfg.api_key_encrypted or ""), model=cfg.active_model or "gemini-1.5-flash"
         )
     if cfg.provider_type in ("ollama", "local_ollama"):
-        return OllamaProvider(_resolved_base_url(cfg.provider_type, cfg.base_url) or LOCAL_OLLAMA_DEFAULT, cfg.active_model or "llama3.1")
+        return OllamaProvider(resolved_base_url(cfg.provider_type, cfg.base_url) or LOCAL_OLLAMA_DEFAULT, cfg.active_model or "llama3.1")
     if cfg.provider_type == "cloud_ollama":
         return OllamaProvider(
-            _resolved_base_url(cfg.provider_type, cfg.base_url) or CLOUD_OLLAMA_DEFAULT,
+            resolved_base_url(cfg.provider_type, cfg.base_url) or CLOUD_OLLAMA_DEFAULT,
             cfg.active_model or "llama3.1",
             decrypt_secret(cfg.api_key_encrypted or "") if cfg.api_key_encrypted else None,
         )
     return None
 
 
-def serialize_provider(p: LLMProviderConfig) -> dict:
-    preview = None
-    if p.api_key_encrypted:
-        try:
-            preview = preview_secret(decrypt_secret(p.api_key_encrypted))
-        except Exception:
-            preview = "****"
-    return {
-        "id": p.id,
-        "name": p.name,
-        "provider_type": p.provider_type,
-        "base_url": p.base_url,
-        "active_model": p.active_model,
-        "is_active": p.is_active,
-        "created_at": p.created_at,
-        "updated_at": p.updated_at,
-        "last_model_sync_at": p.last_model_sync_at,
-        "api_key_preview": preview,
-    }
+def _is_operator_or_legacy_admin(request: Request, x_admin_token: str | None, x_operator_token: str | None) -> bool:
+    return bool(verify_operator_session_token(x_operator_token) or has_operator_or_legacy_admin_header(request, x_admin_token, x_operator_token))
+
+
+def _is_admin_actor(request: Request, x_admin_token: str | None, x_operator_token: str | None, user: User | None) -> bool:
+    if _is_operator_or_legacy_admin(request, x_admin_token, x_operator_token):
+        return True
+    return bool(user_auth_enabled() and user and user.is_admin)
 
 
 @router.get("")
@@ -99,14 +85,24 @@ async def list_providers(session: AsyncSession = Depends(get_session), _: None =
 
 
 @router.post("")
-async def create_provider(payload: ProviderIn, session: AsyncSession = Depends(get_session), _: None = Depends(require_setup_models_tier)):
-    if payload.provider_type == "cloud_ollama" and not payload.api_key:
+async def create_provider(
+    payload: ProviderIn,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    _: None = Depends(require_setup_models_tier),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    x_operator_token: str | None = Header(default=None, alias="x-operator-token"),
+    user: User | None = Depends(get_optional_user),
+):
+    if not _is_admin_actor(request, x_admin_token, x_operator_token, user):
+        raise HTTPException(status_code=403, detail="Only admin users can create provider connections")
+    if payload.provider_type == "cloud_ollama" and not (payload.api_key or "").strip():
         return {"error": "API key is required for cloud_ollama"}
     cfg = LLMProviderConfig(
         name=payload.name,
         provider_type=payload.provider_type,
-        base_url=_resolved_base_url(payload.provider_type, payload.base_url),
-        api_key_encrypted=encrypt_secret(payload.api_key) if payload.api_key else None,
+        base_url=resolved_base_url(payload.provider_type, payload.base_url),
+        api_key_encrypted=encrypt_api_key_if_present(payload.api_key),
         active_model=payload.active_model,
     )
     session.add(cfg)
@@ -124,18 +120,61 @@ async def create_provider(payload: ProviderIn, session: AsyncSession = Depends(g
 
 
 @router.patch("/{provider_id}")
-async def update_provider(provider_id: str, payload: ProviderIn, session: AsyncSession = Depends(get_session), _: None = Depends(require_setup_models_tier)):
+async def update_provider(
+    provider_id: str,
+    payload: ProviderIn,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    _: None = Depends(require_setup_models_tier),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    x_operator_token: str | None = Header(default=None, alias="x-operator-token"),
+    user: User | None = Depends(get_optional_user),
+):
     cfg = await session.get(LLMProviderConfig, provider_id)
     if not cfg:
         return {"error": "Provider not found"}
+    is_admin_actor = _is_admin_actor(request, x_admin_token, x_operator_token, user)
+    if not is_admin_actor:
+        if not (user and (user.subscription_tier or "").strip().lower() == "premium"):
+            raise HTTPException(status_code=403, detail="Only premium or admin users can update providers")
+        if cfg.provider_type in ("local_ollama", "ollama"):
+            raise HTTPException(status_code=403, detail="Only admin users can edit Ollama-Native settings")
+        requested_name = (payload.name or cfg.name or "").strip()
+        requested_type = (payload.provider_type or cfg.provider_type or "").strip()
+        requested_active_model = (payload.active_model or cfg.active_model or "").strip()
+        requested_base_url = resolved_base_url(cfg.provider_type, payload.base_url) or ""
+        existing_base_url = cfg.base_url or ""
+        if (
+            requested_name != (cfg.name or "").strip()
+            or requested_type != (cfg.provider_type or "").strip()
+            or requested_active_model != (cfg.active_model or "").strip()
+            or requested_base_url != existing_base_url
+        ):
+            raise HTTPException(status_code=403, detail="Premium users can only update API keys")
+        if not (payload.api_key or "").strip():
+            raise HTTPException(status_code=400, detail="Provide a new API key to update this provider")
+        cfg.api_key_encrypted = encrypt_api_key_if_present(payload.api_key)
+        cfg.updated_at = datetime.utcnow()
+        session.add(cfg)
+        audit_event(
+            session,
+            entity_type="provider",
+            entity_id=cfg.id,
+            action="api_key_update",
+            message=f"Updated API key for provider {cfg.name}",
+            metadata={"provider_type": cfg.provider_type},
+        )
+        await session.commit()
+        await session.refresh(cfg)
+        return serialize_provider(cfg)
     cfg.name = payload.name or cfg.name
     cfg.provider_type = payload.provider_type or cfg.provider_type
-    cfg.base_url = _resolved_base_url(cfg.provider_type, payload.base_url)
+    cfg.base_url = resolved_base_url(cfg.provider_type, payload.base_url)
     cfg.active_model = payload.active_model or cfg.active_model
-    if cfg.provider_type == "cloud_ollama" and not (payload.api_key or cfg.api_key_encrypted):
+    if cfg.provider_type == "cloud_ollama" and not ((payload.api_key or "").strip() or cfg.api_key_encrypted):
         return {"error": "API key is required for cloud_ollama"}
-    if payload.api_key:
-        cfg.api_key_encrypted = encrypt_secret(payload.api_key)
+    if (payload.api_key or "").strip():
+        cfg.api_key_encrypted = encrypt_api_key_if_present(payload.api_key)
     cfg.updated_at = datetime.utcnow()
     session.add(cfg)
     audit_event(
@@ -154,10 +193,16 @@ async def update_provider(provider_id: str, payload: ProviderIn, session: AsyncS
 @router.delete("/{provider_id}")
 async def delete_provider(
     provider_id: str,
+    request: Request,
     payload: ReasonIn | None = None,
     session: AsyncSession = Depends(get_session),
     _: None = Depends(require_setup_models_tier),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    x_operator_token: str | None = Header(default=None, alias="x-operator-token"),
+    user: User | None = Depends(get_optional_user),
 ):
+    if not _is_admin_actor(request, x_admin_token, x_operator_token, user):
+        raise HTTPException(status_code=403, detail="Only admin users can delete providers")
     cfg = await session.get(LLMProviderConfig, provider_id)
     if not cfg:
         return {"error": "Provider not found"}
@@ -175,7 +220,17 @@ async def delete_provider(
 
 
 @router.post("/{provider_id}/activate")
-async def activate_provider(provider_id: str, session: AsyncSession = Depends(get_session), _: None = Depends(require_setup_models_tier)):
+async def activate_provider(
+    provider_id: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+    _: None = Depends(require_setup_models_tier),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    x_operator_token: str | None = Header(default=None, alias="x-operator-token"),
+    user: User | None = Depends(get_optional_user),
+):
+    if not _is_admin_actor(request, x_admin_token, x_operator_token, user):
+        raise HTTPException(status_code=403, detail="Only admin users can change active provider")
     rows = (await session.exec(select(LLMProviderConfig))).all()
     for row in rows:
         row.is_active = row.id == provider_id
@@ -219,6 +274,9 @@ async def test_provider(provider_id: str, session: AsyncSession = Depends(get_se
     cfg = await session.get(LLMProviderConfig, provider_id)
     if not cfg:
         return {"ok": False, "error": "Provider not found"}
+    # Keep immutable identifiers before provider_models() commits and may expire ORM state.
+    cfg_id = cfg.id
+    cfg_name = cfg.name
     started = time.perf_counter()
     result = await provider_models(provider_id, session)
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -226,9 +284,9 @@ async def test_provider(provider_id: str, session: AsyncSession = Depends(get_se
         audit_event(
             session,
             entity_type="provider",
-            entity_id=cfg.id,
+            entity_id=cfg_id,
             action="diagnostic",
-            message=f"Provider test failed for {cfg.name}",
+            message=f"Provider test failed for {cfg_name}",
             metadata={"ok": False, "latency_ms": latency_ms, "models_count": 0, "error": result["error"]},
         )
         await session.commit()
@@ -236,9 +294,9 @@ async def test_provider(provider_id: str, session: AsyncSession = Depends(get_se
     audit_event(
         session,
         entity_type="provider",
-        entity_id=cfg.id,
+        entity_id=cfg_id,
         action="diagnostic",
-        message=f"Provider test passed for {cfg.name}",
+        message=f"Provider test passed for {cfg_name}",
         metadata={"ok": True, "latency_ms": latency_ms, "models_count": len(result.get("models", []))},
     )
     await session.commit()

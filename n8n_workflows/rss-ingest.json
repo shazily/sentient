@@ -1,7 +1,7 @@
 [
 {
   "name": "SENTIENT MVP — RSS ingest",
-  "active": false,
+  "active": true,
   "meta": { "templateCredsSetupCompleted": false },
   "nodes": [
     {

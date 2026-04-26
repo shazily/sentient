@@ -33,7 +33,13 @@ async def _fetch_rows(connector: Connector) -> tuple[list[dict], str | None]:
         return [], str(exc)
 
 
-async def preview_connector_fetch(session: AsyncSession, connector: Connector, *, item_limit: int = 50) -> dict:
+async def preview_connector_fetch(
+    session: AsyncSession,
+    connector: Connector,
+    *,
+    item_limit: int = 50,
+    include_unmatched: bool = False,
+) -> dict:
     """
     Step 2: show what was fetched and which rows match this source's keywords (no DB persistence).
     """
@@ -51,16 +57,19 @@ async def preview_connector_fetch(session: AsyncSession, connector: Connector, *
             "items": [],
         }
 
-    matched_items: list[dict] = []
+    preview_items: list[dict] = []
     no_match_count = 0
     matched_count = 0
     fetched_total = 0
+    keyword_match_counts: dict[str, int] = {}
     for row in rows:
         title, body = _row_text(row)
         if not title and not body:
             continue
         fetched_total += 1
         matches = _match_keywords(title, body, terms)
+        for m in matches:
+            keyword_match_counts[m] = keyword_match_counts.get(m, 0) + 1
         keyword_ok = (not terms) or bool(matches)
         entry = {
             "title": title or "(untitled)",
@@ -71,10 +80,10 @@ async def preview_connector_fetch(session: AsyncSession, connector: Connector, *
         }
         if keyword_ok:
             matched_count += 1
-            if len(matched_items) < item_limit:
-                matched_items.append(entry)
         else:
             no_match_count += 1
+        if (keyword_ok or include_unmatched) and len(preview_items) < item_limit:
+            preview_items.append(entry)
 
     return {
         "ok": True,
@@ -82,7 +91,8 @@ async def preview_connector_fetch(session: AsyncSession, connector: Connector, *
         "fetched_total": fetched_total,
         "matched_count": matched_count,
         "no_match_count": no_match_count,
-        "items": matched_items,
+        "keyword_match_counts": keyword_match_counts,
+        "items": preview_items,
     }
 
 
@@ -91,10 +101,11 @@ async def preview_connector_fetch_with_terms(
     terms: list[str],
     *,
     item_limit: int = 50,
+    include_unmatched: bool = False,
 ) -> dict:
     """
-    Like preview_connector_fetch, but uses provided keyword terms (no DB / no connector id required).
-    Used for wizard dry-runs before a connector row exists.
+    Like preview_connector_fetch, but uses provided keyword terms (no DB reads for terms).
+    Used for wizard dry-runs and Topic Rules previews with session-scoped filters.
     """
     rows, err = await _fetch_rows(connector)
     if err:
@@ -108,16 +119,19 @@ async def preview_connector_fetch_with_terms(
             "items": [],
         }
 
-    matched_items: list[dict] = []
+    preview_items: list[dict] = []
     no_match_count = 0
     matched_count = 0
     fetched_total = 0
+    keyword_match_counts: dict[str, int] = {}
     for row in rows:
         title, body = _row_text(row)
         if not title and not body:
             continue
         fetched_total += 1
         matches = _match_keywords(title, body, terms)
+        for m in matches:
+            keyword_match_counts[m] = keyword_match_counts.get(m, 0) + 1
         keyword_ok = (not terms) or bool(matches)
         entry = {
             "title": title or "(untitled)",
@@ -128,10 +142,10 @@ async def preview_connector_fetch_with_terms(
         }
         if keyword_ok:
             matched_count += 1
-            if len(matched_items) < item_limit:
-                matched_items.append(entry)
         else:
             no_match_count += 1
+        if (keyword_ok or include_unmatched) and len(preview_items) < item_limit:
+            preview_items.append(entry)
 
     return {
         "ok": True,
@@ -139,7 +153,8 @@ async def preview_connector_fetch_with_terms(
         "fetched_total": fetched_total,
         "matched_count": matched_count,
         "no_match_count": no_match_count,
-        "items": matched_items,
+        "keyword_match_counts": keyword_match_counts,
+        "items": preview_items,
     }
 
 
@@ -148,6 +163,19 @@ async def poll_connector(session: AsyncSession, connector: Connector) -> dict:
     Run fetch + keyword filter; persist new Signal rows (sync path when Redis queue is off).
     """
     if connector.connector_type == "upload":
+        return {"ingested": 0, "skipped_duplicate": 0, "skipped_no_match": 0, "fetched_total": 0, "errors": []}
+
+    if connector.connector_type == "market_analysis":
+        row = await session.get(Connector, connector.id)
+        if row:
+            row.last_polled_at = datetime.utcnow()
+            row.last_poll_status = "ok"
+            row.last_poll_message = (
+                "Market analysis connectors do not ingest on Poll — use **Analyse** in Research "
+                "(tickers are stored in the endpoint field, e.g. NVDA or NVDA,AAPL)."
+            )
+            session.add(row)
+            await session.commit()
         return {"ingested": 0, "skipped_duplicate": 0, "skipped_no_match": 0, "fetched_total": 0, "errors": []}
 
     cid = connector.id
@@ -182,7 +210,7 @@ async def poll_connector(session: AsyncSession, connector: Connector) -> dict:
     keyword_fallback = False
     fallback_n = 0
     if terms and not matched_rows and eligible:
-        # Topic tags are a gate: if every headline misses, nothing would persist and the connector stays at 0 signals.
+        # Topic tags are a gate: if all fetched content misses, nothing would persist and the connector stays at 0 signals.
         # Ingest a capped slice anyway so retrieval/chat can use the feed (matched_keywords empty).
         raw_fb = (os.getenv("POLL_FALLBACK_WHEN_NO_KEYWORD_MATCH") or "30").strip()
         try:
@@ -203,6 +231,8 @@ async def poll_connector(session: AsyncSession, connector: Connector) -> dict:
             capped = len(matched_rows) - cap
             break
         title, body = _row_text(row)
+        cfw = row.get("_classification_framework")
+        ccode = row.get("_classification_code")
         st, _ = await insert_signal_from_ingest(
             session,
             connector_id=cid,
@@ -212,6 +242,8 @@ async def poll_connector(session: AsyncSession, connector: Connector) -> dict:
             author=row.get("author"),
             published_at=row.get("published_at"),
             matched_keywords=matches,
+            classification_framework=str(cfw) if cfw else None,
+            classification_code=str(ccode) if ccode else None,
         )
         if st == "duplicate":
             stats["skipped_duplicate"] += 1
@@ -224,7 +256,7 @@ async def poll_connector(session: AsyncSession, connector: Connector) -> dict:
         conn_row.last_poll_status = "ok"
         ms = int((time.perf_counter() - fetch_started) * 1000)
         fb_note = (
-            f" — tag gate 0 matches; ingested {fallback_n} headline(s) without tag overlap (fallback)"
+            f" — tag gate 0 matches; ingested {fallback_n} row(s) without tag overlap (fallback)"
             if keyword_fallback
             else ""
         )

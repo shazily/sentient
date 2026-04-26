@@ -1,14 +1,26 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
+from enum import Enum
 from typing import Optional
 from uuid import uuid4
 
 from sqlmodel import Field, SQLModel
 
 
+class ConnectorType(str, Enum):
+    """Canonical ``connector.connector_type`` values (stored as plain strings in DB)."""
+
+    RSS = "rss"
+    REST_API = "rest_api"
+    OPEN_DATA = "open_data"
+    SCRAPER = "scraper"
+    UPLOAD = "upload"
+    MARKET_ANALYSIS = "market_analysis"
+
+
 def now_utc() -> datetime:
-    return datetime.utcnow()
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def uuid4_str() -> str:
@@ -20,10 +32,15 @@ class User(SQLModel, table=True):
 
     id: str = Field(default_factory=uuid4_str, primary_key=True)
     email: str = Field(index=True, unique=True)
+    username: Optional[str] = Field(default=None, index=True)
+    first_name: str = ""
+    last_name: str = ""
+    organization: str = ""
     password_hash: str
     is_admin: bool = False
     is_active: bool = Field(default=True)
-    subscription_tier: str = "free"  # free | paid
+    subscription_tier: str = "free"  # free | premium
+    premium_expires_at: Optional[datetime] = None
     # When set and tier is paid, chat uses this model on the active provider instead of the instance default.
     preferred_chat_model: Optional[str] = None
     created_at: datetime = Field(default_factory=now_utc)
@@ -45,9 +62,6 @@ class AccessRequest(SQLModel, table=True):
     use_case: str = ""
     status: str = "pending"  # pending | rejected | invited
     created_at: datetime = Field(default_factory=now_utc)
-    # Last Google Sheet webhook outcome (debugging); requests always persist in DB + Setup → Access requests.
-    sheet_forward_status: str = ""
-    sheet_forward_detail: str = ""
 
 
 class PremiumSignupLead(SQLModel, table=True):
@@ -155,6 +169,8 @@ class Signal(SQLModel, table=True):
     qdrant_synced: bool = False
     token_usage: int = 0
     latency_ms: int = 0
+    # JSON string: e.g. {"price_series":[{"date":"...","close":123.4},...]} for market_analysis UI.
+    analysis_metadata: str = Field(default="{}")
 
 
 class ChatSession(SQLModel, table=True):

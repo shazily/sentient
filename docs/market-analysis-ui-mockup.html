@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SENTIENT — Market Analysis (wireframe)</title>
+<!--
+  Stakeholder reference: seven-block layout for Research chat rendering of
+  classification_framework=market_analysis. Implement as React; do not ship
+  this standalone page in production — mirror structure, tokens, and semantics.
+
+  Block order (fixed):
+  1. Decision hero (verdict, confidence, price, model target)
+  2. Analyst signal summary (bar scores)
+  3. Price chart (Alpha Vantage OHLC when available)
+  4. Four analyst cards (Fundamentals, News, Technical, Social)
+  5. Bull/bear debate (conversation)
+  6. Financials table (income statement / AV fundamentals)
+  7. Risk card (portfolio manager)
+
+  Full CSS/HTML from product brief: keep class names (.wrap, .hero, .verdict, .scores,
+  .chart-card, .analyst-grid, .acard, .debate, .ftable-card, .risk-card, .attr) for parity.
+-->
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root {
+  --s0:#fff;--s1:#f9f8f7;--s2:#f2efeb;--s3:#e8e3dc;
+  --b1:rgba(0,0,0,0.06);--b2:rgba(0,0,0,0.11);--b3:rgba(0,0,0,0.18);
+  --t1:#0f0e0d;--t2:#4a4845;--t3:#8c8984;--t4:#b8b4af;
+  --a:#b87320;--a2:#d4892a;--abg:rgba(184,115,32,0.08);--abd:rgba(184,115,32,0.20);
+  --green:#1a9166;--gbg:rgba(26,145,102,0.08);--gbd:rgba(26,145,102,0.18);
+  --red:#b83a35;--rbg:rgba(184,58,53,0.08);--rbd:rgba(184,58,53,0.18);
+  --blue:#2563a8;--bbg:rgba(37,99,168,0.08);
+  --sans:'Geist',sans-serif;--mono:'Geist Mono',monospace;
+  --r1:5px;--r2:9px;--r3:14px;
+  --sh:0 1px 2px rgba(0,0,0,0.05),0 2px 6px rgba(0,0,0,0.04);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--sans);color:var(--t1);background:var(--s1);padding:24px;font-size:13px;line-height:1.5}
+.wrap{max-width:920px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.ai-hd{display:flex;align-items:center;gap:9px;margin-bottom:12px}
+.ai-av{width:24px;height:24px;border-radius:var(--r1);background:var(--a);display:flex;align-items:center;justify-content:center}
+.ai-name{font:600 11px var(--mono);color:var(--t1);letter-spacing:.04em}
+.ai-meta{font:400 10px var(--mono);color:var(--t4);margin-left:auto}
+.hero{
+  background:var(--s0);border:1px solid var(--b2);border-radius:var(--r3);
+  padding:24px;display:grid;grid-template-columns:auto 1fr auto;gap:24px;align-items:center;
+  box-shadow:var(--sh);
+}
+.verdict{display:flex;flex-direction:column;align-items:center;justify-content:center;width:96px;height:96px;border-radius:var(--r2);border:1.5px solid}
+.verdict.buy{background:var(--gbg);border-color:var(--gbd)}
+.verdict-word{font:700 22px var(--sans);letter-spacing:.04em}
+.verdict.buy .verdict-word{color:var(--green)}
+.hero-mid{display:flex;flex-direction:column;gap:6px}
+.hero-ticker{font:600 28px var(--sans);color:var(--t1);line-height:1}
+.scores{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);padding:16px 20px;box-shadow:var(--sh)}
+.scores-title{font:500 10px var(--mono);color:var(--t4);text-transform:uppercase;letter-spacing:.06em;margin-bottom:12px}
+.score-row{display:flex;align-items:center;gap:12px;margin-bottom:9px}
+.score-label{width:110px;flex-shrink:0;font:400 12px var(--sans);color:var(--t2)}
+.score-bar-wrap{flex:1;height:6px;background:var(--s2);border-radius:3px;overflow:hidden}
+.score-bar{height:100%;border-radius:3px}.score-bar.bull{background:var(--green)}
+.chart-card{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);overflow:hidden;box-shadow:var(--sh)}
+.chart-head{padding:10px 14px;border-bottom:1px solid var(--b1);background:var(--s1)}
+.analyst-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.acard{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);overflow:hidden;box-shadow:var(--sh)}
+.debate{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);overflow:hidden;box-shadow:var(--sh)}
+.ftable-card{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);overflow:hidden;box-shadow:var(--sh)}
+.risk-card{background:var(--s0);border:1px solid var(--b1);border-radius:var(--r2);padding:16px 20px;box-shadow:var(--sh)}
+.attr{display:flex;flex-wrap:wrap;gap:5px;padding-top:10px;border-top:1px solid var(--b1)}
+.attr-c{display:inline-flex;padding:2px 7px;background:var(--s1);border:1px solid var(--b1);border-radius:4px;font:400 10px var(--mono);color:var(--t4)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="ai-hd"><div class="ai-av"></div><div class="ai-name">SENTIENT</div><div class="ai-meta">TradingAgents · NVDA · 2026-04-19</div></div>
+<div class="hero">
+  <div class="verdict buy"><div class="verdict-word">BUY</div></div>
+  <div class="hero-mid"><div class="hero-ticker">NVDA</div><p style="color:var(--t2);font-size:13px">One-line thesis for sub-two-second scan.</p></div>
+  <div style="text-align:right;font:600 18px var(--sans)">$114.38</div>
+</div>
+<div class="scores"><div class="scores-title">Analyst signal summary</div>
+  <div class="score-row"><div class="score-label">Fundamentals</div><div class="score-bar-wrap"><div class="score-bar bull" style="width:82%"></div></div></div>
+</div>
+<div class="chart-card"><div class="chart-head">Price history · Alpha Vantage</div><div style="padding:24px;color:var(--t3)">SVG / charting lib placeholder</div></div>
+<div class="analyst-grid"><div class="acard" style="padding:14px">Fundamentals card</div><div class="acard" style="padding:14px">News card</div></div>
+<div class="debate" style="padding:14px">Bull / bear debate transcript</div>
+<div class="ftable-card" style="padding:14px">Financials table</div>
+<div class="risk-card"><strong>Risk</strong> — position sizing, stops, horizon</div>
+<div class="attr"><span class="attr-c">TradingAgents</span><span class="attr-c">Alpha Vantage</span></div>
+</div>
+</body>
+</html>

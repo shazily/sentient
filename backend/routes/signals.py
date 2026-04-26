@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlmodel import col, or_, select
@@ -44,7 +46,14 @@ async def get_signal(signal_id: str, session: AsyncSession = Depends(get_session
     row = await session.get(Signal, signal_id)
     if not row:
         raise HTTPException(status_code=404, detail="Not found")
-    return row.model_dump()
+    out = row.model_dump()
+    raw_meta = getattr(row, "analysis_metadata", None) or "{}"
+    try:
+        meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
+    except Exception:
+        meta = {}
+    out["metadata"] = meta if isinstance(meta, dict) else {}
+    return out
 
 
 @router.post("/{signal_id}/classify")

@@ -205,46 +205,48 @@ export function Features() {
         </div>
       </header>
 
-      <section className="features-section" aria-labelledby="features-current">
-        <div className="features-section-h">
-          <span className="features-section-kicker" id="features-current">
-            Current
-          </span>
-          <h2>Shipped in the product</h2>
-        </div>
-        <p className="features-section-lead">
-          Everything here is live for workspaces running this build: sourcing, scoping, chat with citations, and session tooling.
-        </p>
-        <TileList items={CURRENT} />
-      </section>
+      <div className="features-sections-grid">
+        <section className="features-section" aria-labelledby="features-current">
+          <div className="features-section-h">
+            <span className="features-section-kicker" id="features-current">
+              Current
+            </span>
+            <h2>Shipped in the product</h2>
+          </div>
+          <p className="features-section-lead">
+            Everything here is live for workspaces running this build: sourcing, scoping, chat with citations, and session tooling.
+          </p>
+          <TileList items={CURRENT} />
+        </section>
 
-      <section className="features-section" aria-labelledby="features-premium">
-        <div className="features-section-h">
-          <span className="features-section-kicker" id="features-premium">
-            Premium
-          </span>
-          <h2>When your plan unlocks more</h2>
-        </div>
-        <p className="features-section-lead">
-          Premium tiers add export, model choice, and stricter access patterns — without changing the core idea: answers grounded in{" "}
-          <em>your</em> retrieved material.
-        </p>
-        <TileList items={PREMIUM} />
-      </section>
+        <section className="features-section" aria-labelledby="features-premium">
+          <div className="features-section-h">
+            <span className="features-section-kicker" id="features-premium">
+              Premium
+            </span>
+            <h2>When your plan unlocks more</h2>
+          </div>
+          <p className="features-section-lead">
+            Premium tiers add export, model choice, and stricter access patterns — without changing the core idea: answers grounded in{" "}
+            <em>your</em> retrieved material.
+          </p>
+          <TileList items={PREMIUM} />
+        </section>
 
-      <section className="features-section" aria-labelledby="features-roadmap">
-        <div className="features-section-h">
-          <span className="features-section-kicker" id="features-roadmap">
-            Roadmap
-          </span>
-          <h2>Where we are headed</h2>
-        </div>
-        <p className="features-section-lead">
-          Priorities evolve with early customers; this is the direction we are designing toward — deeper automation, teamwork, and
-          measurable answer quality.
-        </p>
-        <TileList items={ROADMAP} />
-      </section>
+        <section className="features-section" aria-labelledby="features-roadmap">
+          <div className="features-section-h">
+            <span className="features-section-kicker" id="features-roadmap">
+              Roadmap
+            </span>
+            <h2>Where we are headed</h2>
+          </div>
+          <p className="features-section-lead">
+            Priorities evolve with early customers; this is the direction we are designing toward — deeper automation, teamwork, and
+            measurable answer quality.
+          </p>
+          <TileList items={ROADMAP} />
+        </section>
+      </div>
 
       <div className="features-cta-row">
         <Link to="/request-access" className="rp-access-banner-cta">

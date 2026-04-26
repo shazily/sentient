@@ -99,6 +99,16 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
+def user_has_active_premium(user: User | None) -> bool:
+    if not user:
+        return False
+    if (user.subscription_tier or "").strip().lower() != "premium":
+        return False
+    if user.premium_expires_at is None:
+        return False
+    return user.premium_expires_at > datetime.utcnow()
+
+
 def create_access_token(user_id: str) -> str:
     exp = datetime.now(timezone.utc) + timedelta(days=jwt_expire_days())
     return jwt.encode({"sub": user_id, "exp": exp}, _jwt_secret(), algorithm=JWT_ALG)

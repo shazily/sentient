@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
+from datetime import date
 from typing import Any
 
 from sqlalchemy import or_
@@ -12,6 +14,9 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from models import ChatMessage, Keyword, Signal
 from services.embeddings import get_embedding
 from services.llm.base import LLMProvider
+from services.market_analysis_run import run_trading_agents_job
+from services.market_chat import enqueue_market_analysis, first_market_connector_id, recent_market_analysis_signal
+from services.market_intent import detect_market_intent
 from services.vector_store import qdrant_url, search_vectors
 
 
@@ -26,27 +31,59 @@ def _norm_signal_id(value: object | None) -> str:
     return str(value).strip()
 
 
+def _normalize_research_topic_terms(terms: list[str] | None) -> list[str] | None:
+    """None = caller did not specify (use DB connector keywords). Empty list = explicit no session filters."""
+    if terms is None:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in terms:
+        raw = (t or "").strip()
+        if len(raw) < 2:
+            continue
+        k = raw.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(raw)
+    return out[:40]
+
+
 async def _retrieval_query_enriched(
     session: AsyncSession,
     user_query: str,
     connector_ids: list[str],
+    *,
+    research_topic_terms: list[str] | None = None,
 ) -> str:
-    """Append in-scope connector topic tags so vector + keyword retrieval align with the user's filters."""
+    """Append topic tags so vector + keyword retrieval align with the user's filters."""
     q = user_query.strip()
     if not connector_ids:
         return q
-    rows = (await session.exec(select(Keyword).where(col(Keyword.connector_id).in_(connector_ids)))).all()
-    terms = sorted({(r.term or "").strip() for r in rows if (r.term or "").strip()}, key=str.lower)
+    norm = _normalize_research_topic_terms(research_topic_terms)
+    if norm is not None:
+        terms = sorted(norm, key=str.lower)
+    else:
+        rows = (await session.exec(select(Keyword).where(col(Keyword.connector_id).in_(connector_ids)))).all()
+        terms = sorted({(r.term or "").strip() for r in rows if (r.term or "").strip()}, key=str.lower)
     if not terms:
         return q
     tail = ", ".join(terms[:36])
     return f"{q}\n\n(Topic tags in scope for retrieval: {tail})"
 
 
-async def _scope_keyword_terms_list(session: AsyncSession, connector_ids: list[str]) -> list[str]:
-    """Distinct topic tag strings on in-scope connectors (saved keywords)."""
+async def _scope_keyword_terms_list(
+    session: AsyncSession,
+    connector_ids: list[str],
+    *,
+    research_topic_terms: list[str] | None = None,
+) -> list[str]:
+    """Distinct topic tags: session filters when provided, else connector ingest keywords."""
     if not connector_ids:
         return []
+    norm = _normalize_research_topic_terms(research_topic_terms)
+    if norm is not None:
+        return norm
     rows = (await session.exec(select(Keyword).where(col(Keyword.connector_id).in_(connector_ids)))).all()
     out: list[str] = []
     seen: set[str] = set()
@@ -489,21 +526,69 @@ async def respond_with_signals(
     query: str,
     connector_ids: list[str],
     pinned_articles: list[dict[str, Any]] | None = None,
+    research_topic_terms: list[str] | None = None,
 ) -> tuple[str, list[str], str | None, int, int, list[dict[str, Any]]]:
     """Returns (assistant_text, signal_ids, model, token_usage, latency_ms, context_hits).
 
     ``context_hits`` is the ordered list actually sent to the LLM (same length/order as [1]…[n]).
     """
     started = time.perf_counter()
+    ticker, _ = detect_market_intent(query)
+    pins: list[dict[str, Any]] = list(pinned_articles or [])
+    if ticker and connector_ids:
+        mc = await first_market_connector_id(session, connector_ids)
+        if mc:
+            recent = await recent_market_analysis_signal(
+                session, ticker=ticker, connector_ids=connector_ids, days=1
+            )
+            if recent is None:
+                job_id, mode = await enqueue_market_analysis(
+                    session,
+                    connector_id=mc,
+                    ticker=ticker,
+                    analysis_date=date.today().isoformat(),
+                )
+                if mode == "queued":
+                    msg = (
+                        f"Running market analysis on **{ticker}**. This can take 30–90 seconds. "
+                        f"Job ID: `{job_id}`.\n\nAsk again in a little while to ground answers in the saved report, "
+                        "or use **Analyse** on the market source card."
+                    )
+                    usage = estimate_tokens(query) + estimate_tokens(msg)
+                    return msg, [], model, usage, int((time.perf_counter() - started) * 1000), []
+                try:
+                    await asyncio.to_thread(
+                        run_trading_agents_job,
+                        mc,
+                        ticker,
+                        date.today().isoformat(),
+                    )
+                except Exception as exc:
+                    msg = f"Market analysis could not complete: {exc}"
+                    usage = estimate_tokens(query) + estimate_tokens(msg)
+                    return msg, [], model, usage, int((time.perf_counter() - started) * 1000), []
+                recent = await recent_market_analysis_signal(
+                    session, ticker=ticker, connector_ids=connector_ids, days=1
+                )
+            if recent:
+                pins.append(
+                    {
+                        "connector_id": recent.connector_id,
+                        "url": recent.url,
+                        "title": recent.title,
+                    }
+                )
+
     if not provider or not model:
         msg = '{"error": "No LLM provider configured. Go to Admin → Models to set one up."}'
         usage = estimate_tokens(query) + estimate_tokens(msg)
         return msg, [], None, usage, int((time.perf_counter() - started) * 1000), []
 
     hits: list[dict[str, Any]] = []
-    pins = pinned_articles or []
     pin_hits = await _hits_from_pinned_previews(session, pins, connector_ids, 8) if pins else []
-    retrieval_query = await _retrieval_query_enriched(session, query, connector_ids)
+    retrieval_query = await _retrieval_query_enriched(
+        session, query, connector_ids, research_topic_terms=research_topic_terms
+    )
     query_focus = _user_question_for_retrieval(query)
     q_lex = (query_focus or query).strip()
     vec_query = query_focus or query.strip()
@@ -527,7 +612,9 @@ async def respond_with_signals(
     pin_id_set = {_norm_signal_id(h.get("signal_id")).lower() for h in pin_hits if h.get("signal_id")}
     hits = _drop_promotional_app_shell_hits(hits, pin_id_set)
 
-    terms_scope = await _scope_keyword_terms_list(session, connector_ids)
+    terms_scope = await _scope_keyword_terms_list(
+        session, connector_ids, research_topic_terms=research_topic_terms
+    )
     terms_effective = _narrow_scope_terms_with_user_focus(query_focus or query, terms_scope) if terms_scope else []
     if terms_effective:
         tlow = [t.strip().lower() for t in terms_effective if len(t.strip()) >= 2]

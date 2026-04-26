@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import logging
 import os
 import re
 from collections import defaultdict, deque
@@ -27,13 +26,12 @@ from security.user_auth import (
     public_registration_enabled,
     require_user,
     user_auth_enabled,
+    user_has_active_premium,
     verify_operator_credentials,
     verify_password,
 )
 from services.llm.factory import load_active_provider
-from services.access_request_sheet import forward_access_request_to_sheet
-
-logger = logging.getLogger(__name__)
+from services.admin_audit import audit_event
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -65,6 +63,8 @@ def _access_rate_allow(ip: str) -> bool:
     return True
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_RESERVED_ADMIN_LOGIN = "admin"
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$")
 
 
 def _normalize_login_email(raw: str) -> str:
@@ -76,12 +76,60 @@ def _normalize_login_email(raw: str) -> str:
     return f"{s}@{domain}"
 
 
+def _normalize_username(raw: str) -> str:
+    return (raw or "").strip().lower()
+
+
+def _email_local_part(email: str) -> str:
+    return (email or "").split("@", 1)[0].strip().lower()
+
+
+def _is_reserved_admin_identity(email: str | None, username: str | None = None) -> bool:
+    if _normalize_username(username or "") == _RESERVED_ADMIN_LOGIN:
+        return True
+    return _email_local_part(email or "") == _RESERVED_ADMIN_LOGIN
+
+
+async def _username_taken(session: AsyncSession, username: str) -> bool:
+    target = _normalize_username(username)
+    rows = (await session.exec(select(User))).all()
+    for row in rows:
+        row_username = _normalize_username(row.username or "")
+        if row_username and row_username == target:
+            return True
+    return False
+
+
+async def _next_unique_username(session: AsyncSession, email: str) -> str:
+    base = _email_local_part(email)
+    if not _USERNAME_RE.match(base):
+        base = re.sub(r"[^a-z0-9._-]", "-", base)
+        base = base.strip("._-")
+        if len(base) < 3:
+            base = "user"
+        if len(base) > 64:
+            base = base[:64]
+    base = _normalize_username(base)
+    if not await _username_taken(session, base):
+        return base
+    for i in range(2, 1000):
+        suffix = f"-{i}"
+        candidate = f"{base[: max(3, 64 - len(suffix))]}{suffix}"
+        if not await _username_taken(session, candidate):
+            return candidate
+    raise HTTPException(status_code=409, detail="Could not allocate a unique username")
+
+
 def _invite_token_hash(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class RegisterIn(BaseModel):
     email: str = Field(min_length=3, max_length=254)
+    username: str = Field(min_length=3, max_length=64)
+    first_name: str = Field(min_length=1, max_length=80)
+    last_name: str = Field(min_length=1, max_length=80)
+    organization: str = Field(default="", max_length=200)
     password: str = Field(min_length=8, max_length=256)
 
 
@@ -107,7 +155,7 @@ class AccessRequestIn(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     first_name: str = Field(min_length=1, max_length=80)
     last_name: str = Field(min_length=1, max_length=80)
-    organization: str = Field(min_length=1, max_length=200)
+    organization: str = Field(default="", max_length=200)
     hear_about_us: str = Field(default="", max_length=4000)
     use_case: AccessRequestUseCase
     message: str = Field(default="", max_length=4000)
@@ -115,6 +163,10 @@ class AccessRequestIn(BaseModel):
 
 class RegisterInviteIn(BaseModel):
     token: str = Field(min_length=10, max_length=500)
+    username: str = Field(min_length=3, max_length=64)
+    first_name: str = Field(min_length=1, max_length=80)
+    last_name: str = Field(min_length=1, max_length=80)
+    organization: str = Field(default="", max_length=200)
     password: str = Field(min_length=8, max_length=256)
 
 
@@ -144,6 +196,8 @@ async def submit_access_request(payload: AccessRequestIn, request: Request, sess
     email = payload.email.strip().lower()
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Invalid email")
+    if _is_reserved_admin_identity(email):
+        raise HTTPException(status_code=400, detail="The admin username is reserved and cannot be requested")
     existing = (await session.exec(select(User).where(col(User.email) == email))).first()
     if existing:
         raise HTTPException(status_code=409, detail="An account already exists for this email — try signing in.")
@@ -167,35 +221,17 @@ async def submit_access_request(payload: AccessRequestIn, request: Request, sess
         status="pending",
     )
     session.add(row)
+    audit_event(
+        session,
+        entity_type="access_request",
+        entity_id=row.id,
+        action="submit",
+        message=f"Submitted access request for {email}",
+        metadata={"email": email, "use_case": payload.use_case},
+    )
     await session.commit()
     await session.refresh(row)
-    external_off = (os.getenv("ACCESS_REQUEST_EXTERNAL_DISABLED") or os.getenv("PREMIUM_SIGNUP_DISABLED") or "").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
-    request_row_id = row.id
-    if not external_off:
-        s_status, s_detail = await forward_access_request_to_sheet(
-            request_id=request_row_id,
-            email=email,
-            first_name=row.first_name,
-            last_name=row.last_name,
-            organization=row.organization,
-            hear_about_us=(row.hear_about_us or "").strip(),
-            use_case=row.use_case,
-            message=(payload.message or "").strip()[:4000],
-        )
-        row.sheet_forward_status = s_status
-        row.sheet_forward_detail = (s_detail or "")[:2000]
-        session.add(row)
-        await session.commit()
-        if s_status == "skipped":
-            logger.warning("access_request id=%s sheet_webhook %s", request_row_id, s_detail)
-        else:
-            logger.info("access_request id=%s sheet_webhook status=%s detail=%s", request_row_id, s_status, s_detail[:300])
-    return {"received": True, "id": request_row_id}
+    return {"received": True, "id": row.id}
 
 
 @router.get("/invite-info")
@@ -218,12 +254,31 @@ async def register_invite(payload: RegisterInviteIn, session: AsyncSession = Dep
     if not inv or inv.used_at is not None or inv.expires_at < now_utc():
         raise HTTPException(status_code=400, detail="Invalid or expired invite")
     email = inv.email.strip().lower()
+    username = _normalize_username(payload.username or "")
+    first_name = (payload.first_name or "").strip()
+    last_name = (payload.last_name or "").strip()
+    organization = (payload.organization or "").strip()
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Invalid invite email")
+    if not _USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="Invalid username (use 3-64 chars: a-z, 0-9, dot, underscore, hyphen)")
+    if _is_reserved_admin_identity(email):
+        raise HTTPException(status_code=400, detail="The admin username is reserved for the administrator account")
     existing = (await session.exec(select(User).where(col(User.email) == email))).first()
     if existing:
         raise HTTPException(status_code=409, detail="Email already registered")
-    user = User(email=email, password_hash=hash_password(payload.password), is_admin=False, subscription_tier="free")
+    if await _username_taken(session, username):
+        raise HTTPException(status_code=409, detail="Username already registered")
+    user = User(
+        email=email,
+        username=username,
+        first_name=first_name,
+        last_name=last_name,
+        organization=organization,
+        password_hash=hash_password(payload.password),
+        is_admin=False,
+        subscription_tier="free",
+    )
     session.add(user)
     inv.used_at = now_utc()
     await session.commit()
@@ -250,12 +305,31 @@ async def register(payload: RegisterIn, session: AsyncSession = Depends(get_sess
     if not public_registration_enabled():
         raise HTTPException(status_code=403, detail="Public registration is closed")
     email = payload.email.strip().lower()
+    username = _normalize_username(payload.username or "")
+    first_name = (payload.first_name or "").strip()
+    last_name = (payload.last_name or "").strip()
+    organization = (payload.organization or "").strip()
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Invalid email")
+    if not _USERNAME_RE.match(username):
+        raise HTTPException(status_code=400, detail="Invalid username (use 3-64 chars: a-z, 0-9, dot, underscore, hyphen)")
+    if _is_reserved_admin_identity(email, username):
+        raise HTTPException(status_code=400, detail="The admin username is reserved for the administrator account")
     existing = (await session.exec(select(User).where(col(User.email) == email))).first()
     if existing:
         raise HTTPException(status_code=409, detail="Email already registered")
-    user = User(email=email, password_hash=hash_password(payload.password), is_admin=False, subscription_tier="free")
+    if await _username_taken(session, username):
+        raise HTTPException(status_code=409, detail="Username already registered")
+    user = User(
+        email=email,
+        username=username,
+        first_name=first_name,
+        last_name=last_name,
+        organization=organization,
+        password_hash=hash_password(payload.password),
+        is_admin=False,
+        subscription_tier="free",
+    )
     session.add(user)
     await session.commit()
     await session.refresh(user)
@@ -267,10 +341,15 @@ async def register(payload: RegisterIn, session: AsyncSession = Depends(get_sess
 async def login(payload: LoginIn, session: AsyncSession = Depends(get_session)):
     if not user_auth_enabled():
         raise HTTPException(status_code=404, detail="User sign-in is not enabled")
+    raw_login = (payload.email or "").strip().lower()
+    user: User | None = None
+    if raw_login and "@" not in raw_login:
+        user = (await session.exec(select(User).where(col(User.username) == raw_login))).first()
     email = _normalize_login_email(payload.email)
     if not _EMAIL_RE.match(email):
         raise HTTPException(status_code=400, detail="Invalid email or username")
-    user = (await session.exec(select(User).where(col(User.email) == email))).first()
+    if user is None:
+        user = (await session.exec(select(User).where(col(User.email) == email))).first()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     if not user.is_active:
@@ -307,17 +386,17 @@ async def change_my_password(
     return {"ok": True}
 
 
-def _is_paid_tier(user: User) -> bool:
-    return (user.subscription_tier or "").strip().lower() == "paid"
+def _is_premium_tier(user: User) -> bool:
+    return user_has_active_premium(user)
 
 
 @router.get("/composer-models")
 async def composer_models(session: AsyncSession = Depends(get_session), user: User = Depends(require_user)):
-    """Catalog from the active LLM provider; paid accounts only (used by Research composer)."""
+    """Catalog from the active LLM provider; premium accounts only (used by Research composer)."""
     if not user_auth_enabled():
         raise HTTPException(status_code=404, detail="User auth is not enabled")
-    if not _is_paid_tier(user):
-        raise HTTPException(status_code=403, detail="Paid tier required to choose a composer model")
+    if not _is_premium_tier(user):
+        raise HTTPException(status_code=403, detail="Active premium subscription required to choose a composer model")
     provider, default_model = await load_active_provider(session)
     if not provider or not default_model:
         return {"models": [], "default_model": None, "preferred": user.preferred_chat_model}
@@ -336,8 +415,8 @@ async def patch_composer_model(
 ):
     if not user_auth_enabled():
         raise HTTPException(status_code=404, detail="User auth is not enabled")
-    if not _is_paid_tier(user):
-        raise HTTPException(status_code=403, detail="Paid tier required to choose a composer model")
+    if not _is_premium_tier(user):
+        raise HTTPException(status_code=403, detail="Active premium subscription required to choose a composer model")
     raw = (payload.model or "").strip()
     if not raw:
         user.preferred_chat_model = None
@@ -372,7 +451,7 @@ async def patch_composer_model(
 def _setup_access_for_user(user: User) -> dict:
     if user.is_admin:
         return {"models": True, "system": True, "user_admin_tab": True}
-    if (user.subscription_tier or "").strip().lower() in ("paid", "premium"):
+    if user_has_active_premium(user):
         return {"models": True, "system": False, "user_admin_tab": False}
     return {"models": False, "system": False, "user_admin_tab": False}
 
@@ -381,7 +460,13 @@ def _user_out(user: User) -> dict:
     return {
         "id": user.id,
         "email": user.email,
+        "username": user.username or _email_local_part(user.email),
+        "first_name": user.first_name or "",
+        "last_name": user.last_name or "",
+        "organization": user.organization or "",
         "subscription_tier": user.subscription_tier,
+        "premium_expires_at": user.premium_expires_at.isoformat() if user.premium_expires_at else None,
+        "premium_active": user_has_active_premium(user),
         "is_admin": user.is_admin,
         "preferred_chat_model": user.preferred_chat_model,
         "setup_access": _setup_access_for_user(user),

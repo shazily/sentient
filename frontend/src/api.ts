@@ -89,13 +89,7 @@ function resStatusPhrase(status: number): string {
 }
 
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = {
-    ...(init?.headers || {}),
-    ...userBearer(),
-    ...adminHeaders(),
-    ...operatorHeaders(),
-    ...researchAnonHeader(),
-  };
+  const headers = { ...(init?.headers || {}), ...buildAuthHeaders() };
   const res = await fetch(path, { ...init, headers });
   const text = await res.text();
   if (!text) {
@@ -122,6 +116,18 @@ export async function apiGet<T>(path: string): Promise<T> {
   return apiRequest<T>(path);
 }
 
+/** GET that bypasses browser/proxy caches for volatile diagnostics/live-preview paths. */
+export async function apiGetNoCache<T>(path: string): Promise<T> {
+  return apiRequest<T>(path, {
+    method: "GET",
+    cache: "no-store",
+    headers: {
+      "Cache-Control": "no-cache, no-store, max-age=0",
+      Pragma: "no-cache",
+    },
+  });
+}
+
 export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
   return apiRequest<T>(path, {
     method: "POST",
@@ -132,13 +138,7 @@ export async function apiPost<T>(path: string, body?: unknown): Promise<T> {
 
 /** POST returning HTTP status (e.g. 202 queued) without throwing on 2xx. */
 export async function apiPostWithStatus<T>(path: string, body?: unknown): Promise<{ status: number; data: T }> {
-  const headers = {
-    "Content-Type": "application/json",
-    ...userBearer(),
-    ...adminHeaders(),
-    ...operatorHeaders(),
-    ...researchAnonHeader(),
-  };
+  const headers = { "Content-Type": "application/json", ...buildAuthHeaders() };
   const res = await fetch(path, {
     method: "POST",
     headers,
@@ -154,6 +154,15 @@ export async function apiPostWithStatus<T>(path: string, body?: unknown): Promis
     }
   }
   return { status: res.status, data };
+}
+
+export function buildAuthHeaders(): Record<string, string> {
+  return {
+    ...userBearer(),
+    ...adminHeaders(),
+    ...operatorHeaders(),
+    ...researchAnonHeader(),
+  };
 }
 
 export async function apiPatch<T>(path: string, body: unknown): Promise<T> {

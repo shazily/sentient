@@ -2,6 +2,9 @@ import { Link } from "react-router-dom";
 import useSWR from "swr";
 import { apiGet } from "../api";
 
+const DEFAULT_SITE_CREDIT = "Developed by Shazily Munawar";
+const DEFAULT_LINKEDIN_URL = "https://www.linkedin.com/in/shazilymunawar/";
+
 type Health = { access_requests_enabled?: boolean };
 
 type AppFooterProps = {
@@ -26,17 +29,14 @@ export function AppFooter({ showRequestAccess: showRequestAccessProp }: AppFoote
     showRequestAccessProp !== undefined
       ? showRequestAccessProp
       : health?.access_requests_enabled === true;
-  const credit = (import.meta.env.VITE_SITE_CREDIT as string | undefined)?.trim();
-  const linkedInUrl = (import.meta.env.VITE_LINKEDIN_URL as string | undefined)?.trim();
+  const credit = ((import.meta.env.VITE_SITE_CREDIT as string | undefined)?.trim() || DEFAULT_SITE_CREDIT).trim();
+  const linkedInUrl = ((import.meta.env.VITE_LINKEDIN_URL as string | undefined)?.trim() || DEFAULT_LINKEDIN_URL).trim();
 
   return (
     <footer className="app-footer" aria-label="Site footer">
       <div className="site-footer-inner site-footer-inner--compact">
         <div className="site-footer-row site-footer-row--compact">
           <nav className="site-footer-links" aria-label="Footer navigation">
-            <Link to="/">Research</Link>
-            <Link to="/features">Features</Link>
-            <Link to="/blog">Blog</Link>
             {showRequestAccess ? <Link to="/request-access">Request access</Link> : null}
             <Link to="/privacy">Privacy</Link>
             <Link to="/copyright">Copyright</Link>
@@ -70,19 +70,8 @@ export function AppFooter({ showRequestAccess: showRequestAccessProp }: AppFoote
               v{__SENTIENT_APP_VERSION__}
             </span>
           </div>
+          <span className="site-footer-oneline-copy">© {new Date().getFullYear()} SENTIENT. All rights reserved.</span>
         </div>
-        <p className="site-footer-oneline">
-          <span className="site-footer-oneline-product">
-            <strong>SENTIENT</strong> — grounded research chat over your own sources, with clear citations and optional premium
-            features when your plan includes them.
-          </span>
-          <span className="site-footer-oneline-sep" aria-hidden>
-            ·
-          </span>
-          <span className="site-footer-oneline-copy">
-            © {new Date().getFullYear()} SENTIENT. All rights reserved.
-          </span>
-        </p>
       </div>
     </footer>
   );

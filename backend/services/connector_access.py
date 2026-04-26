@@ -10,7 +10,12 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from models import Connector, User
-from security.user_auth import admin_token_valid, user_auth_enabled, verify_operator_session_token
+from security.user_auth import (
+    admin_token_valid,
+    user_auth_enabled,
+    user_has_active_premium,
+    verify_operator_session_token,
+)
 
 
 def free_user_rss_max() -> int:
@@ -23,7 +28,7 @@ def free_user_rss_max() -> int:
 def paid_connector_types() -> set[str]:
     raw = os.getenv(
         "PAID_USER_CONNECTOR_TYPES",
-        "rest,scraper,opendata,upload,n8n_rss,n8n_rest",
+        "rest,rest_api,scraper,opendata,upload,n8n_rss,n8n_rest,market_analysis",
     )
     return {x.strip().lower() for x in raw.split(",") if x.strip()}
 
@@ -58,9 +63,9 @@ async def count_owned_connectors(session: AsyncSession, user_id: str) -> int:
 
 
 def assert_user_may_create_connector(user: User, connector_type: str) -> None:
-    paid = (user.subscription_tier or "").strip().lower() == "paid"
+    premium = user_has_active_premium(user)
     ct = (connector_type or "").strip().lower()
-    if paid:
+    if premium:
         if ct == "upload":
             raise HTTPException(
                 status_code=403,
@@ -76,13 +81,12 @@ def assert_user_may_create_connector(user: User, connector_type: str) -> None:
     if ct != "rss":
         raise HTTPException(
             status_code=402,
-            detail="Free accounts may only add RSS feeds. Paid plans unlock REST, scraper, and other source types.",
+            detail="Free accounts may only add RSS feeds. Premium plans unlock REST, scraper, and other source types.",
         )
 
 
 async def assert_user_under_rss_cap(session: AsyncSession, user: User) -> None:
-    paid = (user.subscription_tier or "").strip().lower() == "paid"
-    if paid:
+    if user_has_active_premium(user):
         return
     n = await count_owned_connectors(session, user.id)
     if n >= free_user_rss_max():
@@ -107,7 +111,7 @@ def admin_from_header(
         if user:
             if user.is_admin:
                 return True
-            if (user.subscription_tier or "").strip().lower() in ("paid", "premium"):
+            if user_has_active_premium(user):
                 return True
         return False
     return admin_token_valid(x_admin_token)

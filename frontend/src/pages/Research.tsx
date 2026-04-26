@@ -13,13 +13,16 @@ import {
 } from "react";
 import { Link } from "react-router-dom";
 import useSWR from "swr";
-import { apiDelete, apiGet, apiPatch, apiPost, apiPostWithStatus, canPerformConnectorMutation } from "../api";
+import { MarketAnalysisPanel } from "../components/MarketAnalysisPanel";
+import { apiDelete, apiGet, apiGetNoCache, apiPatch, apiPost, apiPostWithStatus, canPerformConnectorMutation } from "../api";
 
 type Session = { id: string; title: string; updated_at?: string };
 type ConnectorRow = {
   id: string;
   name: string;
   connector_type: string;
+  endpoint?: string;
+  enabled?: boolean;
   last_poll_status?: string | null;
   last_poll_message?: string | null;
   /** Rows in DB for this connector (ingested corpus). */
@@ -40,6 +43,7 @@ type FetchPreview = {
   fetched_total: number;
   matched_count: number;
   no_match_count: number;
+  keyword_match_counts?: Record<string, number>;
   items: PreviewItem[];
 };
 type RetrievalHit = {
@@ -495,6 +499,7 @@ function AnalystPromptPickPanel(props: {
 function typeIconClass(t: string): string {
   if (t === "rss") return "ic-rss";
   if (t === "scraper") return "ic-web";
+  if (t === "market_analysis") return "ic-mkt";
   return "ic-api";
 }
 
@@ -502,6 +507,7 @@ function typeLabel(t: string): string {
   if (t === "rss") return "RSS";
   if (t === "scraper") return "WEB";
   if (t === "open_data" || t === "rest_api") return "API";
+  if (t === "market_analysis") return "MKT";
   return t.slice(0, 3).toUpperCase();
 }
 
@@ -509,6 +515,30 @@ const LS_RAIL_W = "sentient-rp-left-w";
 const LS_RAIL_COLLAPSED = "sentient-rp-left-collapsed";
 const LS_FEEDS_OPEN = "sentient-rp-feeds-open";
 const LS_RESEARCH_ANON = "sentient_research_anon_id";
+/** Session-scoped Topic Rules filters (not connector ingest keywords). */
+const LS_RESEARCH_TOPIC_FILTERS = "sentient-research-topic-filters";
+
+function readResearchTopicTerms(): string[] {
+  try {
+    const raw = localStorage.getItem(LS_RESEARCH_TOPIC_FILTERS);
+    if (!raw) return [];
+    const p = JSON.parse(raw) as unknown;
+    if (!Array.isArray(p)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const x of p) {
+      const t = String(x ?? "").trim();
+      if (t.length < 2) continue;
+      const k = t.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(t);
+    }
+    return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  } catch {
+    return [];
+  }
+}
 
 function ensureResearchAnonId(): void {
   try {
@@ -536,21 +566,29 @@ export function Research() {
     admin_auth_required?: boolean;
     user_auth_enabled?: boolean;
     access_requests_enabled?: boolean;
+    active_provider?: string | null;
     active_model?: string | null;
+    alpha_vantage_configured?: boolean;
   }>("/api/health", apiGet, { refreshInterval: 60_000 });
   const hasUserAccess = Boolean(localStorage.getItem("sentient_access_token")?.trim());
   const { data: meData, mutate: mutateMe } = useSWR<{
     authenticated?: boolean;
-    user?: { subscription_tier?: string; preferred_chat_model?: string | null } | null;
+    user?: {
+      subscription_tier?: string;
+      premium_active?: boolean;
+      is_admin?: boolean;
+      preferred_chat_model?: string | null;
+    } | null;
   }>(hasUserAccess && healthInfo?.user_auth_enabled ? "/api/auth/me" : null, apiGet, { refreshInterval: 120_000 });
-  const isPaidTier =
-    Boolean(meData?.authenticated) && (meData?.user?.subscription_tier || "").trim().toLowerCase() === "paid";
-  const canExportSession = isPaidTier;
+  const isPremiumTier = Boolean(meData?.authenticated) && Boolean(meData?.user?.premium_active);
+  const isAdminUser = Boolean(meData?.authenticated) && Boolean(meData?.user?.is_admin);
+  const isFreeTierUser = Boolean(meData?.authenticated) && !isPremiumTier && !isAdminUser;
+  const canExportSession = !healthInfo?.user_auth_enabled || isPremiumTier || isAdminUser;
   const { data: composerModels, error: composerModelsError, mutate: mutateComposerModels } = useSWR<{
     models: string[];
     default_model: string | null;
     preferred: string | null;
-  }>(isPaidTier && hasUserAccess ? "/api/auth/composer-models" : null, apiGet, { refreshInterval: 120_000 });
+  }>(isPremiumTier && hasUserAccess ? "/api/auth/composer-models" : null, apiGet, { refreshInterval: 120_000 });
   const { data: chatSessionsList, mutate: refreshChatSessions } = useSWR<Session[]>("/api/chat/sessions", apiGet, {
     revalidateOnFocus: false,
   });
@@ -562,9 +600,13 @@ export function Research() {
   const [keywordsByConn, setKeywordsByConn] = useState<Record<string, Keyword[]>>({});
   const [previewByConn, setPreviewByConn] = useState<Record<string, FetchPreview | null>>({});
   const [previewLoading, setPreviewLoading] = useState<Record<string, boolean>>({});
+  const [previewFreshAtByConn, setPreviewFreshAtByConn] = useState<Record<string, number>>({});
+  const [freshnessNowMs, setFreshnessNowMs] = useState(() => Date.now());
   const [kwDraft, setKwDraft] = useState<Record<string, string>>({});
   const [pollingId, setPollingId] = useState<string | null>(null);
   const [pollNotice, setPollNotice] = useState<string | null>(null);
+  const [marketPanelOpen, setMarketPanelOpen] = useState(false);
+  const [marketPanelTicker, setMarketPanelTicker] = useState("");
   const [input, setInput] = useState("");
   const [composerModelBusy, setComposerModelBusy] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -575,10 +617,11 @@ export function Research() {
   >([]);
   /** Preview rows user turned off after they matched keywords (so they stay unchecked). */
   const [autoPinSuppressed, setAutoPinSuppressed] = useState<Set<string>>(() => new Set());
-  const [previewFilterByConn, setPreviewFilterByConn] = useState<Record<string, string>>({});
   const [bulkTopicDraft, setBulkTopicDraft] = useState("");
   /** One-line confirmation after bulk-add (no duplicate chip list). */
   const [bulkApplyToast, setBulkApplyToast] = useState<string | null>(null);
+  /** Topic Rules filters: drive previews on the Topics tab + chat retrieval (not per-feed ingest tags). */
+  const [researchTopicTerms, setResearchTopicTerms] = useState<string[]>(() => readResearchTopicTerms());
   /** Which assistant bubble’s retrieval the right panel shows; null = latest assistant. */
   const [contextReplyIndex, setContextReplyIndex] = useState<number | null>(null);
   const [rightTab, setRightTab] = useState<"context" | "history" | "export">("context");
@@ -589,18 +632,20 @@ export function Research() {
   const [sessionContextListOpen, setSessionContextListOpen] = useState(true);
   /** Per-source blocks in Context; key omitted = expanded */
   const [ctxSourceFolded, setCtxSourceFolded] = useState<Record<string, boolean>>({});
-  const [topicRemoveBusy, setTopicRemoveBusy] = useState(false);
   const [feedsSectionOpen, setFeedsSectionOpen] = useState(true);
+  const [leftRailTab, setLeftRailTab] = useState<"topics" | "sources">("topics");
   const [leftRailCollapsed, setLeftRailCollapsed] = useState(false);
   const [leftRailWidth, setLeftRailWidth] = useState(280);
+  const previewSeqByConnRef = useRef<Record<string, number>>({});
   const canMutate = canPerformConnectorMutation(healthInfo);
+  const canManageSources = !healthInfo?.user_auth_enabled || isPremiumTier || isAdminUser;
   const addSourcesHref = useMemo(() => {
     const next = encodeURIComponent("/setup?tab=connectors");
-    if (healthInfo?.user_auth_enabled && !canMutate) {
+    if (healthInfo?.user_auth_enabled && !canManageSources) {
       return `/login?next=${next}`;
     }
     return "/setup?tab=connectors";
-  }, [healthInfo?.user_auth_enabled, canMutate]);
+  }, [healthInfo?.user_auth_enabled, canManageSources]);
 
   const sortedComposerModels = useMemo(() => {
     const raw = composerModels?.models;
@@ -613,7 +658,7 @@ export function Research() {
   }, [composerModels?.models, composerModels?.preferred]);
 
   const showComposerPicker =
-    isPaidTier && hasUserAccess && !composerModelsError && sortedComposerModels.length > 0;
+    isPremiumTier && hasUserAccess && !composerModelsError && sortedComposerModels.length > 0;
 
   const displayChatModel = useMemo(() => {
     const pref = (composerModels?.preferred || "").trim();
@@ -821,13 +866,21 @@ export function Research() {
   useEffect(() => {
     const list = connectors || [];
     setSelectedIds((prev) => {
-      if (prev.length === 0 && list.length) return list.map((c) => c.id);
+      if (prev.length === 0 && sourceList.length) return sourceList.map((c) => c.id);
       return prev.filter((id) => list.some((c) => c.id === id));
     });
   }, [connectors]);
 
   const connectorIdsKey = useMemo(() => (connectors || []).map((c) => c.id).sort().join(","), [connectors]);
   const selectedIdsKey = useMemo(() => [...selectedIds].sort().join(","), [selectedIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_RESEARCH_TOPIC_FILTERS, JSON.stringify(researchTopicTerms));
+    } catch {
+      /* ignore */
+    }
+  }, [researchTopicTerms]);
 
   const hasUserMessaged = useMemo(() => messages.some((m) => m.role === "user"), [messages]);
 
@@ -983,146 +1036,106 @@ export function Research() {
     }));
   }, [connectors, selectedIds, displayedRetrieval]);
 
-  const loadKeywordsOnly = useCallback(async (cid: string) => {
-    try {
-      const kws = await apiGet<Keyword[]>(`/api/connectors/${cid}/keywords`);
-      setKeywordsByConn((p) => ({ ...p, [cid]: Array.isArray(kws) ? kws : [] }));
-    } catch {
-      setKeywordsByConn((p) => ({ ...p, [cid]: [] }));
-    }
-  }, []);
+  const loadConnectorExtras = useCallback(
+    async (cid: string, profile: "topics" | "sources") => {
+      const seq = (previewSeqByConnRef.current[cid] || 0) + 1;
+      previewSeqByConnRef.current[cid] = seq;
+      try {
+        const kws = await apiGet<Keyword[]>(`/api/connectors/${cid}/keywords`);
+        if (previewSeqByConnRef.current[cid] !== seq) return;
+        setKeywordsByConn((p) => ({ ...p, [cid]: Array.isArray(kws) ? kws : [] }));
+      } catch {
+        if (previewSeqByConnRef.current[cid] !== seq) return;
+        setKeywordsByConn((p) => ({ ...p, [cid]: [] }));
+      }
 
-  const loadConnectorExtras = useCallback(async (cid: string) => {
-    try {
-      const kws = await apiGet<Keyword[]>(`/api/connectors/${cid}/keywords`);
-      setKeywordsByConn((p) => ({ ...p, [cid]: Array.isArray(kws) ? kws : [] }));
-    } catch {
-      setKeywordsByConn((p) => ({ ...p, [cid]: [] }));
-    }
+      const params = new URLSearchParams();
+      params.set("limit", "80");
+      params.set("include_all", "1");
+      if (profile === "sources") {
+        params.set("raw_fetch", "1");
+      } else {
+        const hasTerms = researchTopicTerms.some((t) => t.trim().length > 0);
+        if (hasTerms) {
+          for (const t of researchTopicTerms) {
+            const s = t.trim();
+            if (s) params.append("match_terms", s);
+          }
+        } else {
+          params.set("raw_fetch", "1");
+        }
+      }
 
-    setPreviewLoading((p) => ({ ...p, [cid]: true }));
-    try {
-      const previewRaw = await apiGet<FetchPreview | { error: string }>(
-        `/api/connectors/${cid}/preview?limit=40`,
-      );
-      const preview: FetchPreview =
-        "error" in previewRaw && !("ok" in previewRaw)
-          ? {
-              ok: false,
-              error: previewRaw.error,
-              keyword_terms: [],
-              fetched_total: 0,
-              matched_count: 0,
-              no_match_count: 0,
-              items: [],
-            }
-          : (previewRaw as FetchPreview);
-      setPreviewByConn((p) => ({ ...p, [cid]: preview }));
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Preview request failed";
-      setPreviewByConn((p) => ({
-        ...p,
-        [cid]: {
-          ok: false,
-          error: msg,
-          keyword_terms: [],
-          fetched_total: 0,
-          matched_count: 0,
-          no_match_count: 0,
-          items: [],
-        },
-      }));
-    } finally {
-      setPreviewLoading((p) => ({ ...p, [cid]: false }));
-    }
-  }, []);
+      setPreviewLoading((p) => ({ ...p, [cid]: true }));
+      try {
+        const previewRaw = await apiGetNoCache<FetchPreview | { error: string }>(
+          `/api/connectors/${cid}/preview?${params.toString()}`,
+        );
+        if (previewSeqByConnRef.current[cid] !== seq) return;
+        const preview: FetchPreview =
+          "error" in previewRaw && !("ok" in previewRaw)
+            ? {
+                ok: false,
+                error: previewRaw.error,
+                keyword_terms: [],
+                fetched_total: 0,
+                matched_count: 0,
+                no_match_count: 0,
+                keyword_match_counts: {},
+                items: [],
+              }
+            : (previewRaw as FetchPreview);
+        setPreviewByConn((p) => ({ ...p, [cid]: preview }));
+        if (preview.ok) {
+          setPreviewFreshAtByConn((p) => ({ ...p, [cid]: Date.now() }));
+        }
+      } catch (e) {
+        if (previewSeqByConnRef.current[cid] !== seq) return;
+        const msg = e instanceof Error ? e.message : "Preview request failed";
+        setPreviewByConn((p) => ({
+          ...p,
+          [cid]: {
+            ok: false,
+            error: msg,
+            keyword_terms: [],
+            fetched_total: 0,
+            matched_count: 0,
+            no_match_count: 0,
+            keyword_match_counts: {},
+            items: [],
+          },
+        }));
+      } finally {
+        if (previewSeqByConnRef.current[cid] === seq) {
+          setPreviewLoading((p) => ({ ...p, [cid]: false }));
+        }
+      }
+    },
+    [researchTopicTerms],
+  );
 
   useEffect(() => {
     Object.keys(expanded).forEach((cid) => {
-      if (expanded[cid]) void loadConnectorExtras(cid);
+      if (expanded[cid]) void loadConnectorExtras(cid, "sources");
     });
   }, [expanded, loadConnectorExtras, connectorIdsKey]);
 
-  /** Keep topic tags in memory for every in-scope source so scope-wide summaries stay accurate without expanding each card. */
   useEffect(() => {
-    if (!selectedIds.length) return;
-    let cancelled = false;
-    void (async () => {
-      await Promise.all(
-        selectedIds.map(async (cid) => {
-          if (cancelled) return;
-          await loadKeywordsOnly(cid);
-        }),
-      );
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedIdsKey, loadKeywordsOnly]);
+    if (leftRailTab !== "topics" || !selectedIds.length) return;
+    void Promise.all(selectedIds.map((cid) => loadConnectorExtras(cid, "topics")));
+  }, [leftRailTab, selectedIdsKey, researchTopicTerms, loadConnectorExtras, selectedIds]);
 
-  const keywordsReadyForScope = useMemo(
-    () => selectedIds.length > 0 && selectedIds.every((id) => keywordsByConn[id] !== undefined),
-    [selectedIds, keywordsByConn],
-  );
+  useEffect(() => {
+    if (leftRailTab !== "sources") return;
+    const ids = Object.keys(expanded).filter((cid) => expanded[cid]);
+    if (!ids.length) return;
+    void Promise.all(ids.map((cid) => loadConnectorExtras(cid, "sources")));
+  }, [leftRailTab, expanded, loadConnectorExtras]);
 
-  /** Tags on every toggled source (intersection); with one source, all its tags. */
-  const sharedTopicsOnAllSources = useMemo(() => {
-    if (!keywordsReadyForScope || selectedIds.length < 1) return [] as string[];
-    const norm = (t: string) => t.trim().toLowerCase();
-    const lists = selectedIds.map((id) => (keywordsByConn[id] || []).map((k) => k.term.trim()).filter(Boolean));
-    if (selectedIds.length === 1) {
-      const seen = new Set<string>();
-      const out: string[] = [];
-      for (const raw of lists[0]) {
-        const n = norm(raw);
-        if (!n || seen.has(n)) continue;
-        seen.add(n);
-        out.push(raw);
-      }
-      return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-    }
-    const sets = lists.map((terms) => new Set(terms.map(norm)));
-    const [first, ...rest] = sets;
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const raw of lists[0]) {
-      const n = norm(raw);
-      if (!n || seen.has(n)) continue;
-      if (!first.has(n) || !rest.every((s) => s.has(n))) continue;
-      seen.add(n);
-      out.push(raw);
-    }
-    return out.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-  }, [keywordsReadyForScope, selectedIds, keywordsByConn]);
-
-  /** Distinct tags used on at least one in-scope source (research map). */
-  const unionTopicsInScope = useMemo(() => {
-    if (!keywordsReadyForScope || !selectedIds.length) return [] as string[];
-    const norm = (t: string) => t.trim().toLowerCase();
-    const seen = new Map<string, string>();
-    for (const id of selectedIds) {
-      for (const k of keywordsByConn[id] || []) {
-        const t = k.term.trim();
-        const n = norm(t);
-        if (!n || seen.has(n)) continue;
-        seen.set(n, t);
-      }
-    }
-    return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
-  }, [keywordsReadyForScope, selectedIds, keywordsByConn]);
-
-  /** Union minus “on every feed” — avoids listing the same tag twice when it is already shared. */
-  const unionOnlyTopics = useMemo(() => {
-    if (!keywordsReadyForScope || selectedIds.length < 2) return [] as string[];
-    const norm = (t: string) => t.trim().toLowerCase();
-    const sharedNorm = new Set(sharedTopicsOnAllSources.map((t) => norm(t)));
-    return unionTopicsInScope.filter((t) => !sharedNorm.has(norm(t)));
-  }, [keywordsReadyForScope, selectedIds.length, sharedTopicsOnAllSources, unionTopicsInScope]);
-
-  /** Rolled up from live RSS previews already loaded for in-scope sources (matched = headlines hitting your tags). */
+  /** Rolled up from live RSS previews (Topic Rules tab uses session filter terms for matches). */
   const showLiveHeadlineCounts = useMemo(
-    () => keywordsReadyForScope && selectedIds.length > 0 && unionTopicsInScope.length > 0,
-    [keywordsReadyForScope, selectedIds.length, unionTopicsInScope.length],
+    () => selectedIds.length > 0 && researchTopicTerms.length > 0,
+    [selectedIds.length, researchTopicTerms.length],
   );
 
   const scopeKeywordMatchSnapshot = useMemo(() => {
@@ -1147,13 +1160,104 @@ export function Research() {
     };
   }, [selectedIds, previewByConn, previewLoading]);
 
+  useEffect(() => {
+    const timer = window.setInterval(() => setFreshnessNowMs(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const scopePreviewFreshness = useMemo(() => {
+    const staleAfterMs = 2 * 60 * 1000;
+    const formatAge = (ms: number) => {
+      if (ms < 1000) return "just now";
+      const sec = Math.floor(ms / 1000);
+      if (sec < 60) return `${sec}s`;
+      const min = Math.floor(sec / 60);
+      if (min < 60) return `${min}m`;
+      const hr = Math.floor(min / 60);
+      const remMin = min % 60;
+      return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`;
+    };
+    const times = selectedIds
+      .map((id) => previewFreshAtByConn[id] || 0)
+      .filter((v): v is number => v > 0)
+      .sort((a, b) => a - b);
+    const loadedCount = times.length;
+    const scopeCount = selectedIds.length;
+    const missingCount = Math.max(0, scopeCount - loadedCount);
+    if (loadedCount === 0) {
+      return {
+        stale: false,
+        status: "No successful preview refresh yet.",
+        detail:
+          scopeCount > 0 ? `Loaded 0/${scopeCount} feeds. Run Refresh counts to pull live rows.` : "No feeds in scope.",
+      };
+    }
+    const oldestAt = times[0];
+    const latestAt = times[times.length - 1];
+    const oldestAgeMs = Math.max(0, freshnessNowMs - oldestAt);
+    const latestAgeMs = Math.max(0, freshnessNowMs - latestAt);
+    const stale = oldestAgeMs > staleAfterMs && scopeKeywordMatchSnapshot.previewLoadingCount === 0;
+    return {
+      stale,
+      status: `Last refreshed ${formatAge(latestAgeMs)} ago (${loadedCount}/${scopeCount} feed${scopeCount === 1 ? "" : "s"}).`,
+      detail: stale
+        ? `Stale data warning: oldest feed is ${formatAge(oldestAgeMs)} old. Refresh counts to update topic links.`
+        : `${missingCount > 0 ? `${missingCount} feed(s) still unloaded. ` : ""}Oldest feed snapshot is ${formatAge(oldestAgeMs)} old.`,
+    };
+  }, [selectedIds, previewFreshAtByConn, freshnessNowMs, scopeKeywordMatchSnapshot.previewLoadingCount]);
+
+  const scopeMatchedRowsByTopic = useMemo(() => {
+    const nameById = new Map((connectors || []).map((c) => [c.id, c.name]));
+    const topicIndex = new Map<
+      string,
+      {
+        topic: string;
+        sources: { connectorId: string; connectorName: string; rows: PreviewItem[] }[];
+      }
+    >();
+    const sourceIndexByTopic = new Map<string, Map<string, { connectorId: string; connectorName: string; rows: PreviewItem[] }>>();
+    const norm = (t: string) => t.trim().toLowerCase();
+    for (const topic of researchTopicTerms) {
+      const key = norm(topic);
+      topicIndex.set(key, { topic, sources: [] });
+      sourceIndexByTopic.set(key, new Map());
+    }
+    for (const cid of selectedIds) {
+      const pv = previewByConn[cid];
+      if (!pv?.ok) continue;
+      for (const item of pv.items || []) {
+        if (!item.matches_keywords) continue;
+        for (const mk of item.matched_keywords || []) {
+          const topicKey = norm(mk);
+          const bucket = topicIndex.get(topicKey);
+          if (!bucket) continue;
+          const bySource = sourceIndexByTopic.get(topicKey);
+          if (!bySource) continue;
+          if (!bySource.has(cid)) {
+            bySource.set(cid, {
+              connectorId: cid,
+              connectorName: nameById.get(cid) || "Source",
+              rows: [],
+            });
+          }
+          bySource.get(cid)!.rows.push(item);
+        }
+      }
+    }
+    for (const [topicKey, bucket] of topicIndex) {
+      const src = sourceIndexByTopic.get(topicKey);
+      bucket.sources = src ? [...src.values()] : [];
+    }
+    return [...topicIndex.values()];
+  }, [connectors, selectedIds, previewByConn, researchTopicTerms]);
+
   const [scopePreviewRefreshBusy, setScopePreviewRefreshBusy] = useState(false);
 
   async function refreshPreviewMatchForAllInScope() {
     if (!selectedIds.length) return;
     setScopePreviewRefreshBusy(true);
     try {
-      await Promise.all(selectedIds.map((cid) => loadConnectorExtras(cid)));
+      await Promise.all(selectedIds.map((cid) => loadConnectorExtras(cid, "topics")));
     } finally {
       setScopePreviewRefreshBusy(false);
     }
@@ -1252,75 +1356,51 @@ export function Research() {
     if (!term) return;
     await apiPost(`/api/connectors/${cid}/keywords`, { term });
     setKwDraft((p) => ({ ...p, [cid]: "" }));
-    await loadConnectorExtras(cid);
+    await loadConnectorExtras(cid, "sources");
   }
 
   async function removeKeyword(cid: string, kwId: string) {
     if (!canMutate) return;
     await apiDelete(`/api/connectors/${cid}/keywords/${kwId}`);
-    await loadConnectorExtras(cid);
+    await loadConnectorExtras(cid, "sources");
   }
 
   function normKeywordTerm(t: string): string {
     return t.trim().toLowerCase();
   }
 
-  /** Drop this topic from every in-scope connector that has a matching tag (case-insensitive). */
-  async function removeTopicFromAllInScope(displayTerm: string) {
-    if (!canMutate || selectedIds.length === 0) return;
+  /** Remove a Topic Rules filter (session-scoped; does not change ingest tags on feeds). */
+  function removeResearchTopic(displayTerm: string) {
     const target = normKeywordTerm(displayTerm);
     if (!target) return;
-    setTopicRemoveBusy(true);
-    try {
-      for (const cid of selectedIds) {
-        const kws = keywordsByConn[cid] || [];
-        for (const k of kws) {
-          if (normKeywordTerm(k.term) !== target) continue;
-          try {
-            await apiDelete(`/api/connectors/${cid}/keywords/${k.id}`);
-          } catch {
-            /* continue */
-          }
-        }
-      }
-      await refreshConnectors();
-      await Promise.all(
-        selectedIds.map(async (cid) => {
-          await loadKeywordsOnly(cid);
-          await loadConnectorExtras(cid);
-        }),
-      );
-    } finally {
-      setTopicRemoveBusy(false);
-    }
+    setResearchTopicTerms((prev) => prev.filter((t) => normKeywordTerm(t) !== target));
   }
 
-  async function addTopicToAllInScope() {
-    if (!canMutate) return;
+  function addResearchTopicsFromBulk() {
     const terms = bulkTopicDraft
       .split(/[\n,;]+/)
       .map((s) => s.trim())
       .filter(Boolean);
     if (!terms.length || selectedIds.length === 0) return;
-    for (const cid of selectedIds) {
-      for (const term of terms) {
-        try {
-          await apiPost(`/api/connectors/${cid}/keywords`, { term });
-        } catch {
-          /* continue other sources / terms */
-        }
-      }
-    }
+    setResearchTopicTerms((prev) => {
+      const seen = new Set<string>();
+      const merged: string[] = [];
+      const push = (raw: string) => {
+        const t = raw.trim();
+        if (t.length < 2) return;
+        const k = t.toLowerCase();
+        if (seen.has(k)) return;
+        seen.add(k);
+        merged.push(t);
+      };
+      for (const t of prev) push(t);
+      for (const t of terms) push(t);
+      merged.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+      return merged;
+    });
     setBulkTopicDraft("");
     setBulkApplyToast(
-      `Added ${terms.join(" · ")} to ${selectedIds.length} in-scope feed(s). They appear under Topic tags below.`,
-    );
-    await refreshConnectors();
-    await Promise.all(
-      selectedIds.map(async (cid) => {
-        await loadKeywordsOnly(cid);
-        await loadConnectorExtras(cid);
-      }),
+      `Added ${terms.join(" · ")} to research filters. Ingest tags on each feed stay under Feed Sources.`,
     );
   }
 
@@ -1335,7 +1415,7 @@ export function Research() {
         window.setTimeout(() => setPollNotice(null), 10_000);
       }
       await refreshConnectors();
-      await loadConnectorExtras(cid);
+      await loadConnectorExtras(cid, "sources");
     } finally {
       setPollingId(null);
     }
@@ -1349,7 +1429,12 @@ export function Research() {
     e?.preventDefault();
     const raw = override ?? input;
     const content = raw.trim();
-    if (!chatSessionId || !content) return;
+    if (!content) return;
+    if (tryInterceptMarketAnalysis(content)) {
+      setInput("");
+      return;
+    }
+    if (!chatSessionId) return;
     setLastSendError(null);
     setContextReplyIndex(null);
     setFocusedCite(null);
@@ -1367,6 +1452,7 @@ export function Research() {
         content,
         connector_ids: selectedIds,
         pinned_articles: pinsForChatSend,
+        research_topic_terms: researchTopicTerms,
       });
       const ids = resp.signal_ids_used || [];
       let retrieval = resp.retrieval || [];
@@ -1400,44 +1486,93 @@ export function Research() {
   }
 
   const list = connectors || [];
+  const sourceList = useMemo(
+    () =>
+      list.filter((c) => {
+        const t = (c.connector_type || "").trim().toLowerCase();
+        if (t === "market_analysis" || t === "capability_market") return false;
+        // Alpha Vantage template connectors are setup/inventory resources, not chat feed rails.
+        if ((c.name || "").trim().toLowerCase().startsWith("alpha vantage")) return false;
+        return true;
+      }),
+    [list],
+  );
+
+  function tryInterceptMarketAnalysis(message: string): boolean {
+    const TICKER_RE = /\b([A-Z]{1,5})\b|\$([A-Z]{1,5})\b/;
+    const tickerMatch = message.match(TICKER_RE);
+    const low = message.toLowerCase();
+    const hasMarketKeywords = [
+      "analyse",
+      "analyze",
+      "analysis",
+      "stock",
+      "buy",
+      "sell",
+      "hold",
+      "price target",
+      "earnings",
+    ].some((k) => low.includes(k));
+    if (!tickerMatch || !hasMarketKeywords) return false;
+    const ticker = String(tickerMatch[1] || tickerMatch[2] || "")
+      .trim()
+      .toUpperCase();
+    if (!ticker) return false;
+    setMarketPanelTicker(ticker);
+    setMarketPanelOpen(true);
+    return true;
+  }
 
   function renderInlineWithCites(text: string, citeMax: number): ReactNode {
     if (citeMax < 1) return text;
-    const re = /\[(\d+)\]/g;
+    const re = /\[([0-9,\s]+)\]/g;
     const parts: ReactNode[] = [];
     let last = 0;
     let m: RegExpExecArray | null;
     let frag = 0;
+    const renderCiteLink = (n: number): ReactNode => (
+      <a
+        key={`cite-${frag++}`}
+        href={`#ctx-cite-${n}`}
+        className="rp-cite-link"
+        title={`Source ${n} in Context`}
+        onClick={(e) => {
+          e.preventDefault();
+          setRightTab("context");
+          setSessionContextListOpen(true);
+          const hit = displayedRetrieval[n - 1];
+          const cid = (hit?.connector_id || "").trim();
+          if (cid) {
+            setCtxSourceFolded((p) => ({ ...p, [cid]: false }));
+          }
+          setFocusedCite(n);
+          window.requestAnimationFrame(() => {
+            window.requestAnimationFrame(() => {
+              document.getElementById(`ctx-cite-${n}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+            });
+          });
+        }}
+      >
+        [{n}]
+      </a>
+    );
+
     while ((m = re.exec(text)) !== null) {
       if (m.index > last) parts.push(text.slice(last, m.index));
-      const n = Number.parseInt(m[1] || "0", 10);
-      if (n >= 1 && n <= citeMax) {
-        parts.push(
-          <a
-            key={`cite-${frag++}`}
-            href={`#ctx-cite-${n}`}
-            className="rp-cite-link"
-            title={`Source ${n} in Context`}
-            onClick={(e) => {
-              e.preventDefault();
-              setRightTab("context");
-              setSessionContextListOpen(true);
-              const hit = displayedRetrieval[n - 1];
-              const cid = (hit?.connector_id || "").trim();
-              if (cid) {
-                setCtxSourceFolded((p) => ({ ...p, [cid]: false }));
-              }
-              setFocusedCite(n);
-              window.requestAnimationFrame(() => {
-                window.requestAnimationFrame(() => {
-                  document.getElementById(`ctx-cite-${n}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-                });
-              });
-            }}
-          >
-            [{n}]
-          </a>,
-        );
+      const rawGroup = m[1] || "";
+      const tokens = rawGroup.split(",").map((t) => t.trim()).filter(Boolean);
+      const nums = tokens.map((t) => Number.parseInt(t, 10));
+      const allNumeric = nums.every((n) => Number.isFinite(n));
+      if (allNumeric && nums.length > 0) {
+        const inRange = nums.every((n) => n >= 1 && n <= citeMax);
+        if (inRange) {
+          nums.forEach((n, idx) => {
+            if (idx > 0) parts.push(", ");
+            parts.push(renderCiteLink(n));
+          });
+        } else {
+          parts.push(m[0]);
+        }
       } else {
         parts.push(m[0]);
       }
@@ -1581,7 +1716,7 @@ export function Research() {
                 />
               </svg>
             </span>
-            <span className="rp-left-reveal-text">Sources</span>
+            <span className="rp-left-reveal-text">Research Controls</span>
           </button>
         ) : (
           <>
@@ -1596,21 +1731,40 @@ export function Research() {
                 >
                   ‹
                 </button>
-                <span className="panel-label">Sources</span>
-                <Link to={addSourcesHref} className="icon-btn" title="Add source">
-                  +
-                </Link>
+                <span className="panel-label">Research Controls</span>
               </div>
+              <div className="scope-tabs" role="tablist" aria-label="Left panel sections">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={leftRailTab === "topics"}
+                  className={`scope-tab-btn${leftRailTab === "topics" ? " scope-tab-btn--active" : ""}`}
+                  onClick={() => setLeftRailTab("topics")}
+                >
+                  Topic Rules
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={leftRailTab === "sources"}
+                  className={`scope-tab-btn${leftRailTab === "sources" ? " scope-tab-btn--active" : ""}`}
+                  onClick={() => setLeftRailTab("sources")}
+                >
+                  Feed Sources
+                </button>
+              </div>
+              {leftRailTab === "topics" ? (
               <div className="panel-scope-research">
           <section className="scope-block" aria-labelledby="scope-add-heading">
             <div className="scope-block-hd">
               <h2 id="scope-add-heading" className="scope-block-title">
-                Add tags to every in-scope feed
+                Add research filters
               </h2>
               <p className="scope-block-hint">
-                <strong>Apply</strong> adds terms to every feed you have toggled on below. Remove with <strong>×</strong> under Topic tags.
+                <strong>Apply</strong> adds terms used for Topic Rules previews, matched links, and chat retrieval. They do{" "}
+                <strong>not</strong> change ingest tags on feeds — manage those under Feed Sources.
                 {selectedIds.length > 0 ? (
-                  <span className="scope-inline-meta"> {selectedIds.length} on.</span>
+                  <span className="scope-inline-meta"> {selectedIds.length} feed(s) in scope.</span>
                 ) : null}
               </p>
             </div>
@@ -1619,17 +1773,20 @@ export function Research() {
                 className="bulk-kw-in"
                 placeholder="e.g. climate, OPEC, elections…"
                 value={bulkTopicDraft}
-                disabled={!canMutate}
                 onChange={(e) => setBulkTopicDraft(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && void addTopicToAllInScope()}
-                aria-label="Topics to add to all in-scope feeds"
-                title="Separate with comma, semicolon, or newline. Each term becomes a keyword on every in-scope feed."
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  e.preventDefault();
+                  addResearchTopicsFromBulk();
+                }}
+                aria-label="Research topic filters to apply in scope"
+                title="Separate with comma, semicolon, or newline. Stored in this browser for Topic Rules + answers."
               />
               <button
                 type="button"
                 className="bulk-kw-go"
-                disabled={!canMutate || !bulkTopicDraft.trim() || selectedIds.length === 0}
-                onClick={() => void addTopicToAllInScope()}
+                disabled={!bulkTopicDraft.trim() || selectedIds.length === 0}
+                onClick={() => addResearchTopicsFromBulk()}
               >
                 Apply
               </button>
@@ -1652,105 +1809,42 @@ export function Research() {
           <section className="scope-block" aria-labelledby="scope-tags-heading">
             <div className="scope-block-hd">
               <h2 id="scope-tags-heading" className="scope-block-title">
-                Topic tags
+                Research filters
               </h2>
-              <p className="scope-block-hint">Per-connector tags; filter previews and answers.</p>
+              <p className="scope-block-hint">
+                These terms scope Topic Rules previews and chat answers. Per-feed ingest tags live on the Feed Sources tab.
+              </p>
             </div>
             {selectedIds.length === 0 ? (
               <p className="scope-empty rp-muted">Turn on at least one feed using the toggle on each card.</p>
-            ) : !keywordsReadyForScope ? (
-              <p className="scope-empty rp-muted">Loading topic tags…</p>
-            ) : selectedIds.length === 1 ? (
-              unionTopicsInScope.length === 0 ? (
-                <p className="scope-empty rp-muted">No tags on this feed yet. Add some above or open the card and use +.</p>
-              ) : (
-                <div className="scope-chip-row scope-chip-row--wrap" aria-label="Topic tags on this feed">
-                  {unionTopicsInScope.map((t) => (
-                    <span key={t} className="scope-chip scope-chip--removable">
-                      <span className="scope-chip-txt">{t}</span>
-                      <button
-                        type="button"
-                        className="scope-chip-remove"
-                        disabled={!canMutate || topicRemoveBusy}
-                        title={canMutate ? `Remove “${t}” from this feed` : "Sign in to edit topics"}
-                        aria-label={`Remove topic ${t}`}
-                        onClick={() => void removeTopicFromAllInScope(t)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              )
-            ) : unionTopicsInScope.length === 0 ? (
-              <p className="scope-empty rp-muted">No topic tags on toggled feeds yet. Use the box above or per-feed +.</p>
+            ) : researchTopicTerms.length === 0 ? (
+              <p className="scope-empty rp-muted">No filters yet. Add terms above (with at least one feed in scope).</p>
             ) : (
-              <>
-                <div className="scope-topic-group">
-                  <div className="scope-topic-subhd">On every in-scope feed</div>
-                  {sharedTopicsOnAllSources.length === 0 ? (
-                    <p className="scope-empty rp-muted scope-empty--tight">
-                      No tag is on all {selectedIds.length} feeds yet. Same spelling on each feed counts; bulk-add helps.
-                    </p>
-                  ) : (
-                    <div className="scope-chip-row scope-chip-row--wrap" aria-label="Tags present on every in-scope feed">
-                      {sharedTopicsOnAllSources.map((t) => (
-                        <span key={t} className="scope-chip scope-chip--removable">
-                          <span className="scope-chip-txt">{t}</span>
-                          <button
-                            type="button"
-                            className="scope-chip-remove"
-                            disabled={!canMutate || topicRemoveBusy}
-                            title={canMutate ? `Remove “${t}” from every in-scope feed` : "Sign in required"}
-                            aria-label={`Remove topic ${t} from every in-scope feed`}
-                            onClick={() => void removeTopicFromAllInScope(t)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                <div className="scope-topic-group">
-                  <div className="scope-topic-subhd">Only on some feeds</div>
-                  {unionOnlyTopics.length === 0 ? (
-                    <p className="scope-empty rp-muted scope-empty--tight">
-                      {sharedTopicsOnAllSources.length > 0
-                        ? "Every tag is on all toggled feeds — nothing extra here."
-                        : "—"}
-                    </p>
-                  ) : (
-                    <div className="scope-chip-row scope-chip-row--wrap" aria-label="Tags on some but not all in-scope feeds">
-                      {unionOnlyTopics.slice(0, 24).map((t) => (
-                        <span key={t} className="scope-chip scope-chip--removable scope-chip--partial">
-                          <span className="scope-chip-txt">{t}</span>
-                          <button
-                            type="button"
-                            className="scope-chip-remove"
-                            disabled={!canMutate || topicRemoveBusy}
-                            title={canMutate ? `Remove “${t}” from every in-scope feed that has it` : "Sign in required"}
-                            aria-label={`Remove topic ${t} from every in-scope feed that has it`}
-                            onClick={() => void removeTopicFromAllInScope(t)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {unionOnlyTopics.length > 24 && (
-                    <p className="scope-union-more rp-muted">+{unionOnlyTopics.length - 24} more — expand feeds below to edit per source.</p>
-                  )}
-                </div>
-              </>
+              <div className="scope-chip-row scope-chip-row--wrap" aria-label="Research topic filters">
+                {researchTopicTerms.map((t) => (
+                  <span key={t} className="scope-chip scope-chip--removable">
+                    <span className="scope-chip-txt">{t}</span>
+                    <button
+                      type="button"
+                      className="scope-chip-remove"
+                      title={`Remove “${t}” from research filters`}
+                      aria-label={`Remove filter ${t}`}
+                      onClick={() => removeResearchTopic(t)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
             )}
             {showLiveHeadlineCounts ? (
               <div className="scope-live-counts" aria-labelledby="scope-live-heading">
                 <h3 id="scope-live-heading" className="scope-block-title scope-block-title--sub">
                   Tag match totals
                 </h3>
-                <p className="scope-block-hint scope-block-hint--tight">Live RSS rows vs your topic tags (same as expanded feeds).</p>
+                <p className="scope-block-hint scope-block-hint--tight">
+                  Live RSS rows vs your research filters (previews on this tab use the same terms).
+                </p>
                 <div className="scope-match-panel">
                   <div className="scope-match-strip" role="group" aria-label="Headline totals from live previews">
                     <div className="scope-match-chip scope-match-chip--accent">
@@ -1784,6 +1878,13 @@ export function Research() {
                       scopeKeywordMatchSnapshot.previewLoadingCount === 0 &&
                       " Some feeds not loaded yet."}
                   </p>
+                  <p
+                    className={`scope-freshness${scopePreviewFreshness.stale ? " scope-freshness--stale" : ""}`}
+                    role="status"
+                  >
+                    {scopePreviewFreshness.status}
+                    <span className="scope-freshness-detail">{scopePreviewFreshness.detail}</span>
+                  </p>
                   <button
                     type="button"
                     className="scope-refresh-preview-btn"
@@ -1793,16 +1894,81 @@ export function Research() {
                     {scopePreviewRefreshBusy ? "Fetching…" : "Refresh counts"}
                   </button>
                 </div>
+                <div className="scope-match-links">
+                  <h3 className="scope-block-title scope-block-title--sub">Matched links by topic</h3>
+                  {scopeMatchedRowsByTopic.length === 0 ? (
+                    <p className="scope-empty rp-muted">No research filters in scope yet. Add filters above, then refresh counts.</p>
+                  ) : (
+                    <div className="ctx-list">
+                      {scopeMatchedRowsByTopic.map((group) => (
+                        <section key={group.topic} className="ctx-src-block">
+                          <div className="ctx-src-head">
+                            <span className="ctx-src-name">{group.topic}</span>
+                            <span className="ctx-src-type">{group.sources.reduce((n, s) => n + s.rows.length, 0)}</span>
+                          </div>
+                          {group.sources.length === 0 ? (
+                            <p className="scope-empty rp-muted scope-empty--tight">No matching rows for this topic in current live fetch.</p>
+                          ) : null}
+                          {group.sources.map((src) => (
+                            <div key={`${group.topic}::${src.connectorId}`}>
+                              <div className="scope-topic-subhd">{src.connectorName}</div>
+                              <div className="sig-preview">
+                                {src.rows.map((item, idx) => (
+                                  <div
+                                    key={`${group.topic}::${src.connectorId}::${item.url?.trim() || `${idx}::${item.title}`}`}
+                                    className="sig-item"
+                                  >
+                                    <div className="sig-bullet" aria-hidden />
+                                    <div className="sig-txt">
+                                      {item.url ? (
+                                        <a href={item.url} target="_blank" rel="noreferrer">
+                                          {item.title}
+                                        </a>
+                                      ) : (
+                                        item.title
+                                      )}
+                                      {item.matched_keywords.length > 0 ? (
+                                        <span className="sig-kw"> · {item.matched_keywords.join(", ")}</span>
+                                      ) : null}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      className="sig-ask-btn"
+                                      title="Put a draft question about this headline in the composer"
+                                      onClick={() => injectTitle(item.title)}
+                                    >
+                                      Ask
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ))}
+                        </section>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : null}
           </section>
         </div>
-              {pollNotice && (
+              ) : null}
+              {leftRailTab === "sources" && pollNotice && (
                 <div className="src-error rp-left-notice" style={{ fontSize: 12 }}>
                   {pollNotice}
                 </div>
               )}
+              {leftRailTab === "sources" ? (
               <div className="left-feeds-rail">
+                <div className="left-feeds-actions">
+                  <span className="left-feeds-actions-title">Feeds</span>
+                  {canManageSources ? (
+                    <Link to={addSourcesHref} className="icon-btn" title="Add source" aria-label="Add source">
+                      +
+                    </Link>
+                  ) : null}
+                </div>
                 <button
                   type="button"
                   className="left-feeds-collapse-hd"
@@ -1819,11 +1985,11 @@ export function Research() {
                   </span>
                   <span className="left-feeds-title-wrap">
                     <span className="left-feeds-title">Feeds</span>
-                    {!feedsSectionOpen && list.length > 0 && (
+                    {!feedsSectionOpen && sourceList.length > 0 && (
                       <span className="left-feeds-sub">Tap to show list · scroll inside</span>
                     )}
                   </span>
-                  <span className="left-feeds-count">{list.length}</span>
+                  <span className="left-feeds-count">{sourceList.length}</span>
                 </button>
                 {feedsSectionOpen ? (
                   <div className="left-scroll">
@@ -1833,7 +1999,7 @@ export function Research() {
               that the API is up and you are using the same origin as the UI (e.g. http://localhost:5174 with Docker).
             </div>
           )}
-          {!connectorsError && !connectorsLoading && list.length === 0 && (
+          {!connectorsError && !connectorsLoading && sourceList.length === 0 && (
             <div className="rp-empty-sources">
               <p>No sources configured.</p>
               <Link to={addSourcesHref}>Add a connector</Link> to poll RSS or APIs.
@@ -1844,21 +2010,24 @@ export function Research() {
               Loading sources…
             </p>
           )}
-          {list.map((c) => {
+          {sourceList.map((c) => {
             const open = !!expanded[c.id];
             const err = c.last_poll_status === "error";
             const pv = previewByConn[c.id];
             const loadingPv = !!previewLoading[c.id];
-            const filterQ = (previewFilterByConn[c.id] || "").trim().toLowerCase();
             const rawPreviewItems = pv?.items || [];
-            const previewItems = !filterQ
-              ? rawPreviewItems
-              : rawPreviewItems.filter(
-                  (s) =>
-                    s.title.toLowerCase().includes(filterQ) ||
-                    (s.body || "").toLowerCase().includes(filterQ) ||
-                    s.matched_keywords.some((k) => k.toLowerCase().includes(filterQ)),
-                );
+            const countForKeyword = (term: string): number => {
+              const fromMap = pv?.keyword_match_counts?.[term];
+              if (typeof fromMap === "number") return fromMap;
+              if (!pv?.items?.length) return 0;
+              const n = term.trim().toLowerCase();
+              if (!n) return 0;
+              let count = 0;
+              for (const item of pv.items) {
+                if ((item.matched_keywords || []).some((k) => k.trim().toLowerCase() === n)) count += 1;
+              }
+              return count;
+            };
             const stored = typeof c.signal_count === "number" ? c.signal_count : null;
             const countLabel = err
               ? "error"
@@ -1884,7 +2053,7 @@ export function Research() {
                     {selectedIds.includes(c.id) && keywordsByConn[c.id] !== undefined && (
                       <span
                         className="src-topic-badge"
-                        title={`${keywordsByConn[c.id]!.length} topic tag(s) on this source (in chat scope). Right-hand number = signals stored in DB for this connector.`}
+                        title={`${keywordsByConn[c.id]!.length} ingest tag(s) on this connector (used when polling/ingesting). Right-hand number = signals stored in DB.`}
                       >
                         {keywordsByConn[c.id]!.length}
                       </span>
@@ -1918,6 +2087,7 @@ export function Research() {
                 </div>
                 {open && (
                   <div className="src-body">
+                    <>
                     {err && c.last_poll_message && (
                       <div className="src-error">Connection failed. {c.last_poll_message}</div>
                     )}
@@ -1925,6 +2095,12 @@ export function Research() {
                       {(keywordsByConn[c.id] || []).map((k) => (
                         <span key={k.id} className="kw">
                           {k.term}
+                          {pv?.ok ? (
+                            <span className="kw-count" title={`Live rows containing this tag: ${countForKeyword(k.term)}`}>
+                              {" "}
+                              ({countForKeyword(k.term)})
+                            </span>
+                          ) : null}
                           <span
                             className="kw-x"
                             title="Remove this tag from this source only"
@@ -1940,7 +2116,7 @@ export function Research() {
                     <div className="kw-input-row">
                       <input
                         className="kw-in"
-                        placeholder="Add topic…"
+                        placeholder="Add ingest tag…"
                         value={kwDraft[c.id] || ""}
                         onChange={(e) => setKwDraft((p) => ({ ...p, [c.id]: e.target.value }))}
                         onKeyDown={(e) => e.key === "Enter" && void addKeyword(c.id)}
@@ -1955,26 +2131,12 @@ export function Research() {
                     {healthInfo?.admin_auth_required && !healthInfo?.user_auth_enabled && !canMutate && (
                       <div className="field-error">Set the browser token under Setup → System (must match server ADMIN_TOKEN), or sign in if user accounts are enabled.</div>
                     )}
-                    <div className="preview-filter-row">
-                      <input
-                        className="preview-filter-in"
-                        placeholder="Filter headlines in this list…"
-                        value={previewFilterByConn[c.id] || ""}
-                        onChange={(e) =>
-                          setPreviewFilterByConn((p) => ({
-                            ...p,
-                            [c.id]: e.target.value,
-                          }))
-                        }
-                      />
-                    </div>
                     <div className="sig-preview-hd rp-muted">
-                      {loadingPv ? "Fetching feed (this can take up to a minute)…" : "Live fetch · keyword matches"}
+                      {loadingPv ? "Fetching feed (this can take up to a minute)…" : "Live fetch · all returned rows"}
                       {!loadingPv && pv && pv.ok && (
                         <span className="sig-preview-meta">
                           {" "}
-                          ({pv.fetched_total} fetched
-                          {pv.keyword_terms.length > 0 ? `, ${pv.no_match_count} no match` : ""})
+                          ({pv.fetched_total} fetched)
                         </span>
                       )}
                     </div>
@@ -1984,13 +2146,12 @@ export function Research() {
                     <div className="sig-preview">
                       {loadingPv && <p className="rp-muted" style={{ margin: "6px 0" }}>Loading…</p>}
                       {!loadingPv &&
-                        previewItems.map((s, idx) => {
-                          const rawIdx = rawPreviewItems.indexOf(s);
-                          const rowIdx = rawIdx >= 0 ? rawIdx : idx;
+                        rawPreviewItems.map((s, idx) => {
+                          const rowIdx = idx;
                           const previewKey =
                             s.url && s.url.trim().length > 0
                               ? `${c.id}::${s.url.trim()}`
-                              : `${c.id}::${rawIdx >= 0 ? rawIdx : idx}::${s.title}`;
+                              : `${c.id}::${idx}::${s.title}`;
                           return (
                         <div key={previewKey} className="sig-item">
                           <div
@@ -2038,22 +2199,16 @@ export function Research() {
                         </div>
                           );
                         })}
-                      {!loadingPv && pv?.ok && filterQ && previewItems.length === 0 && rawPreviewItems.length > 0 && (
-                        <p className="rp-muted" style={{ margin: "6px 0" }}>
-                          No headlines match this filter. Clear the filter box to see all items.
-                        </p>
-                      )}
                       {!loadingPv && pv?.ok && (pv.items || []).length === 0 && (
                         <p className="rp-muted" style={{ margin: "6px 0" }}>
-                          {pv.keyword_terms.length > 0
-                            ? "No headlines matched your keywords on this fetch."
-                            : "No items returned (empty feed or parse issue)."}
+                          No items returned (empty feed or parse issue).
                         </p>
                       )}
                     </div>
                     <button type="button" className="poll-btn" disabled={!canMutate || pollingId === c.id} onClick={() => void pollConnector(c.id)}>
                       {pollingId === c.id ? "Polling…" : "Poll now"}
                     </button>
+                    </>
                   </div>
                 )}
               </div>
@@ -2062,6 +2217,7 @@ export function Research() {
                   </div>
                 ) : null}
               </div>
+              ) : null}
             </aside>
             <div
               className="rp-resize-handle"
@@ -2080,7 +2236,61 @@ export function Research() {
       </div>
 
       <div className="rp-center">
-        <div className="msgs">
+        <div className="rp-center-topnav">
+          <div className="rp-center-tools">
+            <div className="rp-center-tools-copy">
+              <span className="rp-center-tools-kicker">Capability</span>
+              <span className="rp-center-tools-title">Market Analysis</span>
+            </div>
+            {!marketPanelOpen ? (
+              <button
+                type="button"
+                className="rp-open-market"
+                onClick={() => {
+                  setMarketPanelOpen(true);
+                  if (!marketPanelTicker) setMarketPanelTicker("NVDA");
+                }}
+              >
+                Open analysis
+              </button>
+            ) : (
+              <button type="button" className="rp-open-market rp-open-market--ghost" onClick={() => setMarketPanelOpen(false)}>
+                Close panel
+              </button>
+            )}
+          </div>
+        </div>
+        <div className="rp-center-body">
+          {marketPanelOpen ? (
+            <section className="rp-market-block" aria-label="Market analysis workbench">
+              <div className="map-panel-outer">
+                <MarketAnalysisPanel
+                  initialTicker={marketPanelTicker}
+                  modelOptions={sortedComposerModels}
+                  defaultQuickModel={sortedComposerModels[0] || (healthInfo?.active_model ?? "") || ""}
+                  defaultDeepModel={(healthInfo?.active_model ?? "").trim() || sortedComposerModels[0] || ""}
+                  llmProvider={(healthInfo?.active_provider || "ollama").trim() || "ollama"}
+                  allowModelOverride={isAdminUser}
+                  onClose={() => {
+                    setMarketPanelOpen(false);
+                  }}
+                  onComplete={() => {
+                    void refreshConnectors();
+                  }}
+                />
+              </div>
+            </section>
+          ) : null}
+          <section
+            className="rp-chat-stack"
+            aria-labelledby={marketPanelOpen ? "rp-chat-heading" : undefined}
+          >
+            {marketPanelOpen ? (
+              <h2 className="rp-block-title" id="rp-chat-heading">
+                Research chat
+              </h2>
+            ) : null}
+            <div className="msgs">
           {sessionMessagesLoading && messages.length === 0 ? (
             <p className="rp-muted" style={{ padding: 24 }}>
               Loading thread…
@@ -2156,6 +2366,8 @@ export function Research() {
               ) : null}
             </div>
           ) : null}
+            </div>
+          </section>
         </div>
 
         <div className="inp-area">
@@ -2488,11 +2700,13 @@ export function Research() {
                   <p className="rp-context-empty rp-context-empty--tight">Nothing to export for this reply.</p>
                 ) : null}
               </div>
-              {!canExportSession ? (
+              {!canExportSession && isFreeTierUser ? (
                 <div className="rp-export-lock" aria-live="polite">
                   <div className="rp-export-lock-card">
                     <p className="rp-export-lock-kicker">Premium feature</p>
-                    <p className="rp-export-lock-msg">Session export is included with approved access. Sign in after approval to use these controls.</p>
+                    <p className="rp-export-lock-msg">
+                      Export is available to premium and admin users. Free tier users can request access to upgrade.
+                    </p>
                     <Link to="/request-access" className="rp-export-lock-cta">
                       Request access
                     </Link>
@@ -2506,7 +2720,7 @@ export function Research() {
             <p className="rp-context-foot-txt">
               {canExportSession
                 ? "Export signals used in this reply from the Export tab (CSV / JSON / Markdown)."
-                : "Open the Export tab to preview the layout — full export is a premium feature after access approval."}
+                : "Open the Export tab to preview the layout. Export is unlocked for premium and admin users."}
             </p>
           </div>
         </div>

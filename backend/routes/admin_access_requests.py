@@ -16,6 +16,8 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from database import get_session
 from models import AccessRequest, SignupInvite, User, now_utc
 from security.setup_rbac import require_instance_owner
+from security.user_auth import get_optional_user
+from services.admin_audit import audit_event
 
 router = APIRouter(prefix="/api/admin", tags=["access-requests"])
 
@@ -30,6 +32,12 @@ def _public_app_base(request: Request) -> str:
         return env
     origin = (request.headers.get("origin") or "").rstrip("/")
     return origin
+
+
+def _actor_label(actor: User | None) -> str:
+    if actor and actor.email:
+        return actor.email
+    return "instance_owner"
 
 
 class DirectInviteIn(BaseModel):
@@ -51,8 +59,6 @@ async def list_access_requests(session: AsyncSession = Depends(get_session), _: 
             "hear_about_us": r.hear_about_us or "",
             "use_case": r.use_case or "",
             "created_at": r.created_at.isoformat() + "Z",
-            "sheet_forward_status": r.sheet_forward_status or "",
-            "sheet_forward_detail": (r.sheet_forward_detail or "")[:500],
         }
         for r in rows
     ]
@@ -64,6 +70,7 @@ async def approve_access_request(
     request: Request,
     session: AsyncSession = Depends(get_session),
     _: None = Depends(require_instance_owner),
+    actor: User | None = Depends(get_optional_user),
 ):
     row = await session.get(AccessRequest, request_id)
     if not row or row.status != "pending":
@@ -81,6 +88,14 @@ async def approve_access_request(
     )
     session.add(inv)
     row.status = "invited"
+    audit_event(
+        session,
+        entity_type="access_request",
+        entity_id=row.id,
+        action="invite",
+        message=f"Approved access request for {email}",
+        metadata={"actor": _actor_label(actor), "email": email},
+    )
     await session.commit()
     base = _public_app_base(request)
     path = f"/register?invite={plain}"
@@ -89,11 +104,24 @@ async def approve_access_request(
 
 
 @router.post("/access-requests/{request_id}/reject")
-async def reject_access_request(request_id: str, session: AsyncSession = Depends(get_session), _: None = Depends(require_instance_owner)):
+async def reject_access_request(
+    request_id: str,
+    session: AsyncSession = Depends(get_session),
+    _: None = Depends(require_instance_owner),
+    actor: User | None = Depends(get_optional_user),
+):
     row = await session.get(AccessRequest, request_id)
     if not row or row.status != "pending":
         raise HTTPException(status_code=404, detail="Request not found or already handled")
     row.status = "rejected"
+    audit_event(
+        session,
+        entity_type="access_request",
+        entity_id=row.id,
+        action="reject",
+        message=f"Rejected access request for {row.email}",
+        metadata={"actor": _actor_label(actor), "email": row.email},
+    )
     await session.commit()
     return {"ok": True}
 
@@ -104,6 +132,7 @@ async def create_direct_invite(
     request: Request,
     session: AsyncSession = Depends(get_session),
     _: None = Depends(require_instance_owner),
+    actor: User | None = Depends(get_optional_user),
 ):
     """Create an invite for an email without a prior access request."""
     email = payload.email.strip().lower()
@@ -122,6 +151,14 @@ async def create_direct_invite(
         access_request_id=None,
     )
     session.add(inv)
+    audit_event(
+        session,
+        entity_type="signup_invite",
+        entity_id=inv.id,
+        action="create",
+        message=f"Created direct signup invite for {email}",
+        metadata={"actor": _actor_label(actor), "email": email},
+    )
     await session.commit()
     base = _public_app_base(request)
     path = f"/register?invite={plain}"

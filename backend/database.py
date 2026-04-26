@@ -1,5 +1,8 @@
 from collections.abc import AsyncGenerator
+import asyncio
+import logging
 import os
+from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -8,11 +11,30 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from models import AnalysisFramework, BlogPost, now_utc
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-if not DATABASE_URL:
-    raise RuntimeError("DATABASE_URL is required")
+# May be empty until startup validation runs; use a syntactically valid placeholder for engine creation only.
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+_engine_url = DATABASE_URL or "postgresql+asyncpg://sentient:sentient_dev@127.0.0.1:5432/sentient"
+engine = create_async_engine(_engine_url, echo=False, future=True)
 
-engine = create_async_engine(DATABASE_URL, echo=False, future=True)
+_log = logging.getLogger(__name__)
+
+
+def _run_alembic_upgrade_sync() -> None:
+    """Apply Alembic revisions to head (sync). Uses DATABASE_URL from the environment."""
+    from alembic import command
+    from alembic.config import Config
+
+    root = Path(__file__).resolve().parent
+    ini_path = root / "alembic.ini"
+    if not ini_path.is_file():
+        _log.warning("alembic.ini missing at %s — skipping Alembic upgrade", ini_path)
+        return
+    cfg = Config(str(ini_path))
+    try:
+        command.upgrade(cfg, "head")
+    except Exception as exc:
+        _log.exception("Alembic upgrade to head failed: %s", exc)
+        raise
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
@@ -109,15 +131,20 @@ async def _seed_admin_user(session: AsyncSession) -> None:
     email_re = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
     if not email_re.match(email):
         return
+    local_name = email.split("@", 1)[0].strip().lower()
+    if local_name != "admin":
+        return
     rotate = (os.getenv("MVP_SEED_ADMIN_ROTATE_PASSWORD") or "").strip().lower() in ("1", "true", "yes", "on")
     existing = (await session.exec(select(User).where(col(User.email) == email))).first()
     if not existing:
         session.add(
             User(
                 email=email,
+                username="admin",
                 password_hash=hash_password(raw_pw),
                 is_admin=True,
-                subscription_tier="paid",
+                subscription_tier="premium",
+                premium_expires_at=None,
             )
         )
         await session.commit()
@@ -129,8 +156,14 @@ async def _seed_admin_user(session: AsyncSession) -> None:
     if not existing.is_admin:
         existing.is_admin = True
         changed = True
-    if (existing.subscription_tier or "").strip().lower() not in ("paid", "premium"):
-        existing.subscription_tier = "paid"
+    if (existing.username or "").strip().lower() != "admin":
+        existing.username = "admin"
+        changed = True
+    if (existing.subscription_tier or "").strip().lower() != "premium":
+        existing.subscription_tier = "premium"
+        changed = True
+    if existing.premium_expires_at is not None:
+        existing.premium_expires_at = None
         changed = True
     if changed:
         session.add(existing)
@@ -138,6 +171,7 @@ async def _seed_admin_user(session: AsyncSession) -> None:
 
 
 async def init_db() -> None:
+    await asyncio.to_thread(_run_alembic_upgrade_sync)
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
         await conn.execute(
@@ -156,6 +190,28 @@ async def init_db() -> None:
         await conn.execute(
             text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS preferred_chat_model VARCHAR')
         )
+        await conn.execute(
+            text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS username VARCHAR')
+        )
+        await conn.execute(
+            text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS first_name VARCHAR DEFAULT \'\'')
+        )
+        await conn.execute(
+            text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS last_name VARCHAR DEFAULT \'\'')
+        )
+        await conn.execute(
+            text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS organization VARCHAR DEFAULT \'\'')
+        )
+        await conn.execute(
+            text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS premium_expires_at TIMESTAMP')
+        )
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_user_username_unique "
+                "ON \"user\" (lower(username)) "
+                "WHERE coalesce(username, '') <> ''"
+            )
+        )
         await conn.execute(text("ALTER TABLE IF EXISTS access_request ADD COLUMN IF NOT EXISTS first_name VARCHAR DEFAULT ''"))
         await conn.execute(text("ALTER TABLE IF EXISTS access_request ADD COLUMN IF NOT EXISTS last_name VARCHAR DEFAULT ''"))
         await conn.execute(text("ALTER TABLE IF EXISTS access_request ADD COLUMN IF NOT EXISTS organization VARCHAR DEFAULT ''"))
@@ -164,13 +220,48 @@ async def init_db() -> None:
         await conn.execute(text("ALTER TABLE IF EXISTS chatsession ADD COLUMN IF NOT EXISTS owner_user_id VARCHAR"))
         await conn.execute(text("ALTER TABLE IF EXISTS chatsession ADD COLUMN IF NOT EXISTS anon_scope VARCHAR"))
         await conn.execute(
-            text("ALTER TABLE IF EXISTS access_request ADD COLUMN IF NOT EXISTS sheet_forward_status VARCHAR DEFAULT ''")
-        )
-        await conn.execute(
-            text("ALTER TABLE IF EXISTS access_request ADD COLUMN IF NOT EXISTS sheet_forward_detail VARCHAR DEFAULT ''")
-        )
-        await conn.execute(
             text('ALTER TABLE IF EXISTS "user" ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE')
+        )
+        await conn.execute(
+            text("UPDATE \"user\" SET subscription_tier = 'premium' WHERE lower(coalesce(subscription_tier, '')) = 'paid'")
+        )
+        await conn.execute(
+            text(
+                "UPDATE \"user\" SET username = 'admin' "
+                "WHERE split_part(lower(coalesce(email, '')), '@', 1) = 'admin'"
+            )
+        )
+        await conn.execute(
+            text(
+                "UPDATE \"user\" u "
+                "SET username = split_part(lower(coalesce(email, '')), '@', 1) "
+                "WHERE coalesce(u.username, '') = '' "
+                "AND split_part(lower(coalesce(u.email, '')), '@', 1) <> 'admin' "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM \"user\" x "
+                "  WHERE lower(coalesce(x.username, '')) = split_part(lower(coalesce(u.email, '')), '@', 1)"
+                ")"
+            )
+        )
+        await conn.execute(
+            text(
+                "UPDATE \"user\" SET premium_expires_at = (CURRENT_TIMESTAMP + INTERVAL '30 days') "
+                "WHERE lower(coalesce(subscription_tier, '')) = 'premium' "
+                "AND premium_expires_at IS NULL "
+                "AND split_part(lower(coalesce(email, '')), '@', 1) <> 'admin'"
+            )
+        )
+        await conn.execute(
+            text(
+                "UPDATE \"user\" SET premium_expires_at = NULL, subscription_tier = 'premium', is_admin = TRUE "
+                "WHERE lower(coalesce(username, '')) = 'admin' "
+                "OR split_part(lower(coalesce(email, '')), '@', 1) = 'admin'"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE IF EXISTS signal ADD COLUMN IF NOT EXISTS analysis_metadata TEXT NOT NULL DEFAULT '{}'"
+            )
         )
     async with AsyncSession(engine) as session:
         await _seed_builtin_frameworks(session)

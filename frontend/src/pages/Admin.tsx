@@ -52,6 +52,7 @@ type AuditEvent = {
   entity_type: string;
   action: string;
   message: string;
+  metadata_json?: string;
   created_at: string;
 };
 type Connector = {
@@ -109,14 +110,26 @@ type CreateConnectorResponse = {
 };
 
 function connectorNeedsUrl(t: string): boolean {
-  return t === "rss" || t === "rest_api" || t === "open_data" || t === "scraper";
+  return t === "rss" || t === "rest_api" || t === "open_data" || t === "scraper" || t === "market_analysis";
 }
 
 function connectorUrlLabel(t: string): string {
   if (t === "rss") return "Feed URL";
   if (t === "scraper") return "Page URL";
+  if (t === "market_analysis") return "Ticker symbols (comma-separated)";
   if (t === "rest_api" || t === "open_data") return "API endpoint URL";
   return "URL";
+}
+
+function parseAuditMetadata(raw?: string): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") return parsed as Record<string, unknown>;
+  } catch {
+    // ignore malformed metadata rows
+  }
+  return {};
 }
 
 function stripHtmlToPlain(s: string): string {
@@ -128,6 +141,11 @@ const SOURCE_TYPE_OPTIONS: { id: string; title: string; hint: string }[] = [
   { id: "rest_api", title: "REST API", hint: "JSON from an HTTP API" },
   { id: "open_data", title: "Open data", hint: "Public HTTP JSON dataset" },
   { id: "scraper", title: "Web page", hint: "Single page via Playwright" },
+  {
+    id: "market_analysis",
+    title: "Market analysis",
+    hint: "TradingAgents pipeline — store tickers in the URL field (e.g. NVDA or NVDA,AAPL). Run from Research.",
+  },
   { id: "upload", title: "Upload", hint: "Placeholder until file ingestion exists" },
 ];
 
@@ -137,6 +155,7 @@ const INVENTORY_TYPE_FILTERS: { id: string; label: string }[] = [
   { id: "rest_api", label: "REST API" },
   { id: "open_data", label: "Open data" },
   { id: "scraper", label: "Web" },
+  { id: "market_analysis", label: "Market" },
   { id: "upload", label: "Upload" },
 ];
 
@@ -166,6 +185,18 @@ function NewSourceWizard(props: {
     probe: FetchPreviewDraft | null;
   } | null>(null);
   const prevWizStepRef = useRef(0);
+  const [connOutputMapping, setConnOutputMapping] = useState<Record<string, unknown>>({});
+  const [connectorTemplates, setConnectorTemplates] = useState<
+    { id: string; name: string; connector_type: string; endpoint: string; output_mapping: Record<string, unknown> }[]
+  >([]);
+
+  useEffect(() => {
+    void apiGet<{ templates?: { id: string; name: string; connector_type: string; endpoint: string; output_mapping: Record<string, unknown> }[] }>(
+      "/api/connectors/templates",
+    )
+      .then((r) => setConnectorTemplates(Array.isArray(r.templates) ? r.templates : []))
+      .catch(() => setConnectorTemplates([]));
+  }, []);
 
   function parseDraftKeywords(): string[] {
     return draftKw
@@ -206,6 +237,17 @@ function NewSourceWizard(props: {
       });
       return;
     }
+    if (connType === "market_analysis") {
+      setProbeResult({
+        ok: true,
+        keyword_terms: [],
+        fetched_total: 0,
+        matched_count: 0,
+        no_match_count: 0,
+        items: [],
+      });
+      return;
+    }
     if (connectorNeedsUrl(connType) && !endpoint) {
       setProbeResult(null);
       return;
@@ -226,7 +268,7 @@ function NewSourceWizard(props: {
         connector_type: connType,
         endpoint,
         scraper_config,
-        output_mapping: {},
+        output_mapping: connOutputMapping,
         draft_keywords: terms,
         limit: 60,
       });
@@ -255,7 +297,7 @@ function NewSourceWizard(props: {
     } finally {
       setProbeLoading(false);
     }
-  }, [canMutate, connType, connUrl, scraperTitleSel, scraperBodySel, draftKw, connName]);
+  }, [canMutate, connType, connUrl, scraperTitleSel, scraperBodySel, draftKw, connName, connOutputMapping]);
 
   async function submitCreate() {
     if (!canMutate) return;
@@ -269,7 +311,7 @@ function NewSourceWizard(props: {
         name: connName.trim() || "Unnamed source",
         endpoint,
         connector_type: connType,
-        output_mapping: {},
+        output_mapping: connOutputMapping,
         scraper_config,
       });
       setDoneSummary({
@@ -285,6 +327,7 @@ function NewSourceWizard(props: {
       setScraperBodySel("");
       setDraftKw("");
       setProbeResult(null);
+      setConnOutputMapping({});
       onSuccess();
     } catch (e) {
       setCreateError(e instanceof Error ? e.message : "Could not create source");
@@ -299,6 +342,7 @@ function NewSourceWizard(props: {
     setProbeResult(null);
     setCreateError(null);
     setDraftKw("");
+    setConnOutputMapping({});
   }
 
   function stepTitle(s: 1 | 2 | 3 | 4): string {
@@ -312,8 +356,9 @@ function NewSourceWizard(props: {
     const prev = prevWizStepRef.current;
     prevWizStepRef.current = wizStep;
     if (wizStep !== 3 || prev === 3) return;
+    if (connType === "market_analysis") return;
     void runProbe();
-  }, [wizStep, runProbe]);
+  }, [wizStep, runProbe, connType]);
 
   const stepLabels: { num: 1 | 2 | 3 | 4; label: string }[] = [
     { num: 1, label: "Type" },
@@ -361,6 +406,7 @@ function NewSourceWizard(props: {
               onChange={(e) => {
                 setConnType(e.target.value);
                 setProbeResult(null);
+                setConnOutputMapping({});
               }}
             >
               {SOURCE_TYPE_OPTIONS.map((c) => (
@@ -371,6 +417,35 @@ function NewSourceWizard(props: {
             </select>
             <p className="src-type-hint">{SOURCE_TYPE_OPTIONS.find((c) => c.id === connType)?.hint}</p>
           </div>
+          {connectorTemplates.length > 0 ? (
+            <div className="src-template-block" style={{ marginTop: 16 }}>
+              <span className="field-lbl">Templates (Alpha Vantage)</span>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                {connectorTemplates.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="btn-secondary"
+                    style={{ fontSize: 12 }}
+                    onClick={() => {
+                      setConnType(t.connector_type);
+                      setConnName(t.name);
+                      setConnUrl(t.endpoint);
+                      setConnOutputMapping(t.output_mapping || {});
+                      setProbeResult(null);
+                      setWizStep(2);
+                    }}
+                  >
+                    {t.name}
+                  </button>
+                ))}
+              </div>
+              <p className="connector-type-hint" style={{ marginTop: 8 }}>
+                Fills REST URL + field mapping. After create, set the Alpha Vantage key on the connector (edit in inventory or
+                re-save auth) if the first poll returns an error.
+              </p>
+            </div>
+          ) : null}
         </div>
       )}
 
@@ -400,7 +475,9 @@ function NewSourceWizard(props: {
                       ? "https://example.com/feed.xml"
                       : connType === "scraper"
                         ? "https://example.com/news/article"
-                        : "https://api.example.com/v1/items"
+                        : connType === "market_analysis"
+                          ? "NVDA or NVDA,AAPL,MSFT"
+                          : "https://api.example.com/v1/items"
                   }
                   value={connUrl}
                   onChange={(e) => {
@@ -435,7 +512,16 @@ function NewSourceWizard(props: {
         </div>
       )}
 
-      {wizStep === 3 && (
+      {wizStep === 3 && connType === "market_analysis" && (
+        <div className="src-wiz-body">
+          <p className="connector-type-hint" style={{ margin: 0 }}>
+            Analysis runs manually from Research (or on your schedule once scheduled polling exists). Each run takes about
+            60 seconds. Store your Alpha Vantage key in <code>.env</code> / Admin env — you can also mirror it in connector auth
+            for templates. Press <strong>Create source</strong>, then open Research → Feeds → <strong>Analyse ticker…</strong>.
+          </p>
+        </div>
+      )}
+      {wizStep === 3 && connType !== "market_analysis" && (
         <div className="src-wiz-body">
           <div className="src-wiz-probe-hint">
             <span className="src-wiz-probe-ic" aria-hidden="true">
@@ -676,6 +762,7 @@ export function Admin() {
   type MeUser = {
     email?: string;
     is_admin?: boolean;
+    subscription_tier?: string;
     setup_access?: { models: boolean; system: boolean; user_admin_tab: boolean };
   };
   const { data: meData } = useSWR<{ authenticated?: boolean; user?: MeUser | null }>(
@@ -695,6 +782,7 @@ export function Admin() {
   const premiumOllamaLock = Boolean(
     healthInfo?.user_auth_enabled && showModelsTab && Boolean(meData?.user) && !meData?.user?.is_admin && !operatorOnlySession,
   );
+  const canAdminProviders = Boolean(!healthInfo?.user_auth_enabled || operatorOnlySession || meData?.user?.is_admin);
 
   const providersKey =
     healthInfo?.user_auth_enabled && meData !== undefined && !showModelsTab ? null : "/api/admin/providers";
@@ -715,11 +803,27 @@ export function Admin() {
   const [modelErrors, setModelErrors] = useState<Record<string, string>>({});
   const [loadingModels, setLoadingModels] = useState<string | null>(null);
   const [providerDiagnostics, setProviderDiagnostics] = useState<Record<string, string>>({});
+  const [providerHealthById, setProviderHealthById] = useState<Record<string, "ok" | "error" | "unknown">>({});
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null);
+  const [savingApiKeyProviderId, setSavingApiKeyProviderId] = useState<string | null>(null);
+  const [savingBaseUrlProviderId, setSavingBaseUrlProviderId] = useState<string | null>(null);
+  const [providerApiKeyDraftById, setProviderApiKeyDraftById] = useState<Record<string, string>>({});
+  const [providerBaseUrlDraftById, setProviderBaseUrlDraftById] = useState<Record<string, string>>({});
+  const [providerConnectModal, setProviderConnectModal] = useState<{
+    open: boolean;
+    stage: "connecting" | "testing" | "success" | "error";
+    title: string;
+    detail: string;
+  }>({
+    open: false,
+    stage: "connecting",
+    title: "",
+    detail: "",
+  });
   const [connectorDiagnostics, setConnectorDiagnostics] = useState<Record<string, string>>({});
   const [selectedConnector, setSelectedConnector] = useState<string>("");
   const [connectorRuns, setConnectorRuns] = useState<ConnectorRun[]>([]);
   const [adminTokenInput, setAdminTokenInput] = useState(localStorage.getItem("sentient_admin_token") || "");
-  const [deleteProviderId, setDeleteProviderId] = useState<string>("");
   const [modelDraftByProvider, setModelDraftByProvider] = useState<Record<string, string>>({});
   const [deleteModal, setDeleteModal] = useState<{ open: boolean; providerId: string; providerName: string }>({
     open: false,
@@ -802,11 +906,8 @@ export function Admin() {
 
   useEffect(() => {
     if (providerType === "local_ollama" || providerType === "ollama") {
-      setBaseUrl((prev) => prev || "http://host.docker.internal:11434");
-      return;
-    }
-    if (providerType === "cloud_ollama") {
-      setBaseUrl((prev) => prev || "https://ollama.com");
+      const baked = (import.meta.env.VITE_OLLAMA_BASE_URL || "").trim();
+      setBaseUrl((prev) => prev || baked || "http://127.0.0.1:11434");
       return;
     }
     if (providerType === "openai_compatible") {
@@ -815,36 +916,89 @@ export function Admin() {
   }, [providerType]);
 
   async function add() {
-    await apiPost("/api/admin/providers", {
-      name,
-      provider_type: providerType,
-      api_key: (providerType === "local_ollama" || providerType === "ollama") ? null : apiKey || null,
-      base_url:
-        providerType === "local_ollama" ||
-        providerType === "ollama" ||
-        providerType === "cloud_ollama" ||
-        providerType === "openai_compatible"
-          ? baseUrl || null
-          : null,
+    setProviderConnectModal({
+      open: true,
+      stage: "connecting",
+      title: "Connecting provider",
+      detail: "Saving credentials and establishing the provider connection…",
     });
-    setName("");
-    setApiKey("");
-    setBaseUrl("");
-    mutate();
+    try {
+      const created = await apiPost<Provider>("/api/admin/providers", {
+        name,
+        provider_type: providerType,
+        api_key: (providerType === "local_ollama" || providerType === "ollama") ? null : apiKey || null,
+        base_url:
+          providerType === "local_ollama" || providerType === "ollama" || providerType === "openai_compatible"
+            ? baseUrl || null
+            : null,
+      });
+      setProviderConnectModal({
+        open: true,
+        stage: "testing",
+        title: "Testing connection",
+        detail: "Running a live model-provider health check…",
+      });
+      const test = await apiPost<{ ok: boolean; latency_ms: number; models_count: number; error?: string }>(
+        `/api/admin/providers/${created.id}/test`,
+      );
+      if (test.ok) {
+        setProviderConnectModal({
+          open: true,
+          stage: "success",
+          title: "Connection established",
+          detail: `Provider reachable (${test.models_count} models, ${test.latency_ms}ms).`,
+        });
+        setProviderHealthById((prev) => ({ ...prev, [created.id]: "ok" }));
+        setProviderDiagnostics((prev) => ({ ...prev, [created.id]: `OK • ${test.latency_ms}ms • ${test.models_count} models` }));
+      } else {
+        setProviderConnectModal({
+          open: true,
+          stage: "error",
+          title: "Saved but test failed",
+          detail: test.error || "Could not verify provider connection right now.",
+        });
+        setProviderHealthById((prev) => ({ ...prev, [created.id]: "error" }));
+      }
+      setName("");
+      setApiKey("");
+      setBaseUrl("");
+      await mutate();
+      void loadProviderDiagnostics(created.id);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Could not save provider";
+      setProviderConnectModal({
+        open: true,
+        stage: "error",
+        title: "Connection failed",
+        detail: msg,
+      });
+    }
   }
 
   async function fetchModels(providerId: string) {
     setLoadingModels(providerId);
-    const result = await apiGet<{ models: string[]; error?: string }>(`/api/admin/providers/${providerId}/models`);
-    setModelsByProvider((prev) => ({ ...prev, [providerId]: result.models || [] }));
-    setModelDraftByProvider((prev) => ({ ...prev, [providerId]: result.models?.[0] || prev[providerId] || "" }));
-    if (result.error) setModelErrors((e) => ({ ...e, [providerId]: result.error || "" }));
-    else setModelErrors((e) => {
-      const n = { ...e };
-      delete n[providerId];
-      return n;
-    });
-    setLoadingModels(null);
+    try {
+      const result = await apiGet<{ models: string[]; error?: string }>(`/api/admin/providers/${providerId}/models`);
+      setModelsByProvider((prev) => ({ ...prev, [providerId]: result.models || [] }));
+      setModelDraftByProvider((prev) => ({ ...prev, [providerId]: result.models?.[0] || prev[providerId] || "" }));
+      if (result.error) {
+        setModelErrors((e) => ({ ...e, [providerId]: result.error || "" }));
+        setProviderHealthById((prev) => ({ ...prev, [providerId]: "error" }));
+      } else {
+        setModelErrors((e) => {
+          const n = { ...e };
+          delete n[providerId];
+          return n;
+        });
+        setProviderHealthById((prev) => ({ ...prev, [providerId]: "ok" }));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Could not fetch models";
+      setModelErrors((prev) => ({ ...prev, [providerId]: msg }));
+      setProviderHealthById((prev) => ({ ...prev, [providerId]: "error" }));
+    } finally {
+      setLoadingModels(null);
+    }
   }
 
   async function setProviderModel(providerId: string, model: string) {
@@ -886,6 +1040,8 @@ export function Admin() {
   }
 
   function providerHealthStatus(providerId: string): "ok" | "error" | "unknown" {
+    const cached = providerHealthById[providerId];
+    if (cached) return cached;
     const diag = providerDiagnostics[providerId] || "";
     const modelErr = modelErrors[providerId] || "";
     const text = `${diag} ${modelErr}`.toLowerCase();
@@ -896,14 +1052,86 @@ export function Admin() {
   }
 
   async function testProvider(providerId: string) {
-    const result = await apiPost<{ ok: boolean; latency_ms: number; models_count: number; error?: string }>(
-      `/api/admin/providers/${providerId}/test`,
-    );
-    const label = result.ok
-      ? `OK • ${result.latency_ms}ms • ${result.models_count} models`
-      : `Error • ${result.latency_ms}ms • ${result.error || "test failed"}`;
-    setProviderDiagnostics((prev) => ({ ...prev, [providerId]: label }));
-    void loadProviderDiagnostics(providerId);
+    setTestingProviderId(providerId);
+    setProviderConnectModal({
+      open: true,
+      stage: "testing",
+      title: "Testing connection",
+      detail: "Running a live provider health check…",
+    });
+    try {
+      const result = await apiPost<{ ok: boolean; latency_ms: number; models_count: number; error?: string }>(
+        `/api/admin/providers/${providerId}/test`,
+      );
+      const label = result.ok
+        ? `OK • ${result.latency_ms}ms • ${result.models_count} models`
+        : `Error • ${result.latency_ms}ms • ${result.error || "test failed"}`;
+      setProviderDiagnostics((prev) => ({ ...prev, [providerId]: label }));
+      setProviderHealthById((prev) => ({ ...prev, [providerId]: result.ok ? "ok" : "error" }));
+      setProviderConnectModal({
+        open: true,
+        stage: result.ok ? "success" : "error",
+        title: result.ok ? "Connection healthy" : "Connection failed",
+        detail: result.ok
+          ? `Provider reachable (${result.models_count} models, ${result.latency_ms}ms).`
+          : result.error || "Could not reach this provider right now.",
+      });
+      void loadProviderDiagnostics(providerId);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : "Test connection failed";
+      setProviderDiagnostics((prev) => ({ ...prev, [providerId]: `Error • ${msg}` }));
+      setProviderHealthById((prev) => ({ ...prev, [providerId]: "error" }));
+      setProviderConnectModal({
+        open: true,
+        stage: "error",
+        title: "Connection failed",
+        detail: msg,
+      });
+    } finally {
+      setTestingProviderId(null);
+    }
+  }
+
+  async function saveProviderApiKey(providerId: string) {
+    const provider = data?.find((x) => x.id === providerId);
+    if (!provider) return;
+    const draft = (providerApiKeyDraftById[providerId] || "").trim();
+    if (!draft) return;
+    setSavingApiKeyProviderId(providerId);
+    try {
+      await apiPatch(`/api/admin/providers/${providerId}`, {
+        name: provider.name,
+        provider_type: provider.provider_type,
+        base_url: provider.base_url ?? null,
+        active_model: provider.active_model ?? null,
+        api_key: draft,
+      });
+      setProviderApiKeyDraftById((prev) => ({ ...prev, [providerId]: "" }));
+      await mutate();
+      await testProvider(providerId);
+    } finally {
+      setSavingApiKeyProviderId(null);
+    }
+  }
+
+  async function saveLocalOllamaBaseUrl(providerId: string) {
+    const provider = data?.find((x) => x.id === providerId);
+    if (!provider) return;
+    const nextBase = (providerBaseUrlDraftById[providerId] || provider.base_url || "").trim();
+    if (!nextBase) return;
+    setSavingBaseUrlProviderId(providerId);
+    try {
+      await apiPatch(`/api/admin/providers/${providerId}`, {
+        name: provider.name,
+        provider_type: provider.provider_type,
+        base_url: nextBase,
+        active_model: provider.active_model ?? null,
+      });
+      await mutate();
+      await testProvider(providerId);
+    } finally {
+      setSavingBaseUrlProviderId(null);
+    }
   }
 
   async function loadProviderDiagnostics(providerId: string) {
@@ -1219,7 +1447,7 @@ export function Admin() {
 
         {tab === "models" && (
           <div className="admin-panels">
-            {!premiumOllamaLock ? (
+            {canAdminProviders ? (
             <section className="admin-panel">
               <div className="admin-panel-hd">
                 <span className="panel-kicker">Add provider</span>
@@ -1248,21 +1476,19 @@ export function Admin() {
                       {providerType === "local_ollama" ? (
                         <span>Ollama-Native uses no API key and defaults to host.docker.internal:11434.</span>
                       ) : (
-                        <span>Cloud Ollama requires an API key and uses HTTPS base URL.</span>
+                        <span>Cloud Ollama requires an API key and always uses https://ollama.com.</span>
                       )}
                     </div>
                   </div>
                 )}
-                {(providerType === "local_ollama" || providerType === "ollama" || providerType === "cloud_ollama" || providerType === "openai_compatible") && (
+                {(providerType === "local_ollama" || providerType === "ollama" || providerType === "openai_compatible") && (
                   <label className="field field--wide">
                     <span className="field-lbl">Base URL</span>
                     <input
                       placeholder={
                         providerType === "local_ollama" || providerType === "ollama"
                           ? "http://host.docker.internal:11434 or http://localhost:11434"
-                          : providerType === "cloud_ollama"
-                            ? "https://ollama.com"
-                            : "https://api.example.com/v1"
+                          : "https://api.example.com/v1"
                       }
                       value={baseUrl}
                       onChange={(e) => setBaseUrl(e.target.value)}
@@ -1283,45 +1509,19 @@ export function Admin() {
               </div>
               <div className="admin-panel-ft admin-panel-ft--split">
                 <button type="button" className="btn-primary" onClick={() => void add()}>
-                  Save provider
-                </button>
-              </div>
-              <div className="admin-panel-ft admin-panel-ft--split">
-                <label className="field field--wide">
-                  <span className="field-lbl">Delete existing provider</span>
-                  <select value={deleteProviderId} onChange={(e) => setDeleteProviderId(e.target.value)}>
-                    <option value="">Select provider…</option>
-                    {(data || []).map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name || p.id} ({p.provider_type})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  disabled={!deleteProviderId}
-                  onClick={() => {
-                    const p = (data || []).find((x) => x.id === deleteProviderId);
-                    if (!p) return;
-                    setDeleteModal({ open: true, providerId: p.id, providerName: providerLabel(p) });
-                    setDeleteProviderId("");
-                  }}
-                >
-                  Delete provider
+                  Save and test connection
                 </button>
               </div>
             </section>
             ) : (
               <section className="admin-panel">
                 <div className="admin-panel-hd">
-                  <span className="panel-kicker">Ollama-Native</span>
-                  <h2>Model only</h2>
+                  <span className="panel-kicker">Premium access</span>
+                  <h2>Provider credentials</h2>
                 </div>
                 <p className="connector-type-hint">
-                  Your workspace manages the native endpoint. You can choose which model runs for chat — add or remove providers is
-                  limited to administrators.
+                  Premium users can test providers and update API keys for non-native providers. Creating/deleting providers and editing
+                  Ollama-Native base URL is limited to administrators.
                 </p>
               </section>
             )}
@@ -1334,13 +1534,20 @@ export function Admin() {
               <div className="provider-list">
                 {(data || []).map((p) => {
                   const healthState = providerHealthStatus(p.id);
+                  const isNativeProvider = p.provider_type === "local_ollama" || p.provider_type === "ollama";
                   const lockNative = premiumOllamaLock && p.provider_type === "local_ollama";
+                  const premiumCanEditApiKey = premiumOllamaLock && !isNativeProvider;
                   return (
                   <article key={p.id} className="provider-row">
                     <div className="provider-head">
                       <div>
                         <div className="provider-titleline">
-                          <span className={`status-dot ${p.is_active ? "on" : "off"}`} aria-hidden="true" />
+                          <span
+                            className={`status-dot ${p.is_active ? "on" : "off"}${
+                              p.is_active ? " status-dot--pulse" : ""
+                            }`}
+                            aria-hidden="true"
+                          />
                           <div className="provider-name">{providerLabel(p)}</div>
                         </div>
                         <div className="provider-meta">
@@ -1380,22 +1587,26 @@ export function Admin() {
                     )}
                     {!lockNative ? (
                     <div className="provider-actions">
-                      <button type="button" className="btn-secondary" onClick={() => void apiPost(`/api/admin/providers/${p.id}/activate`).then(() => mutate())}>
-                        Set active
-                      </button>
+                      {canAdminProviders ? (
+                        <button type="button" className="btn-secondary" onClick={() => void apiPost(`/api/admin/providers/${p.id}/activate`).then(() => mutate())}>
+                          Set active
+                        </button>
+                      ) : null}
                       <button type="button" className="btn-secondary" onClick={() => void fetchModels(p.id)}>
                         {loadingModels === p.id ? "Fetching…" : "Fetch models"}
                       </button>
                       <button type="button" className="btn-secondary" onClick={() => void testProvider(p.id)}>
-                        Test connection
+                        {testingProviderId === p.id ? "Testing…" : "Test connection"}
                       </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => setDeleteModal({ open: true, providerId: p.id, providerName: providerLabel(p) })}
-                      >
-                        Delete
-                      </button>
+                      {canAdminProviders ? (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => setDeleteModal({ open: true, providerId: p.id, providerName: providerLabel(p) })}
+                        >
+                          Delete
+                        </button>
+                      ) : null}
                     </div>
                     ) : null}
                     {lockNative ? (
@@ -1462,6 +1673,47 @@ export function Admin() {
                       </div>
                     )
                     )}
+                    {canAdminProviders && isNativeProvider ? (
+                      <div className="provider-model-picker">
+                        <label className="field field--wide">
+                          <span className="field-lbl">Ollama-Native base URL</span>
+                          <input
+                            value={providerBaseUrlDraftById[p.id] ?? (p.base_url || "")}
+                            onChange={(e) => setProviderBaseUrlDraftById((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                            placeholder="http://host.docker.internal:11434"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={savingBaseUrlProviderId === p.id}
+                          onClick={() => void saveLocalOllamaBaseUrl(p.id)}
+                        >
+                          {savingBaseUrlProviderId === p.id ? "Saving…" : "Save URL"}
+                        </button>
+                      </div>
+                    ) : null}
+                    {premiumCanEditApiKey ? (
+                      <div className="provider-model-picker">
+                        <label className="field field--wide">
+                          <span className="field-lbl">API key</span>
+                          <input
+                            type="password"
+                            value={providerApiKeyDraftById[p.id] || ""}
+                            onChange={(e) => setProviderApiKeyDraftById((prev) => ({ ...prev, [p.id]: e.target.value }))}
+                            placeholder={p.api_key_preview ? `Current: ${p.api_key_preview}` : "Enter API key"}
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={savingApiKeyProviderId === p.id || !(providerApiKeyDraftById[p.id] || "").trim()}
+                          onClick={() => void saveProviderApiKey(p.id)}
+                        >
+                          {savingApiKeyProviderId === p.id ? "Saving…" : "Save API key"}
+                        </button>
+                      </div>
+                    ) : null}
                     {!lockNative && providerDiagnosticsHistory[p.id] && providerDiagnosticsHistory[p.id].length > 0 && (
                       <div className="provider-diagnostics">
                         <div className="provider-diagnostics-head">
@@ -1572,8 +1824,6 @@ export function Admin() {
                 )}
               </div>
             )}
-
-            {tab === "system" && canMutateSystem && healthInfo?.user_auth_enabled ? <AccessRequestsAdmin /> : null}
 
             {health && (
               <div className="admin-block">
@@ -1703,7 +1953,7 @@ export function Admin() {
               <h2>Audit events</h2>
             </div>
             <p className="connector-type-hint" style={{ marginBottom: 12 }}>
-              Latest {audit?.length ?? 0} entries from the server (polls, connector edits, maintenance, provider changes).
+              Latest {audit?.length ?? 0} entries from the server (users, access requests, polls, connector edits, maintenance, provider changes).
             </p>
             <div className="provider-list admin-sublist">
               {(audit || []).map((e) => (
@@ -1714,6 +1964,11 @@ export function Admin() {
                       <div className="provider-meta">
                         <span>{e.entity_type}</span>
                         <span>{e.action}</span>
+                        {(() => {
+                          const meta = parseAuditMetadata(e.metadata_json);
+                          const actor = typeof meta.actor === "string" ? meta.actor : "";
+                          return actor ? <span>actor: {actor}</span> : null;
+                        })()}
                       </div>
                     </div>
                     <span className="mono-pill">{new Date(e.created_at).toLocaleString()}</span>
@@ -1726,9 +1981,21 @@ export function Admin() {
         ) : null}
 
         {tab === "users" && showUsersTab ? (
-          <section className="admin-panel">
+          <div className="admin-users-tab">
             <UserAdminPanel />
-          </section>
+            {canMutateSystem && healthInfo?.user_auth_enabled ? (
+              <section className="admin-panel" style={{ marginTop: 18 }}>
+                <div className="admin-panel-hd">
+                  <span className="panel-kicker">Invites</span>
+                  <h2>Access requests</h2>
+                  <p className="admin-workspace-sub" style={{ marginTop: 6 }}>
+                    Request access submissions are stored in the database and managed here (approve/reject/invite).
+                  </p>
+                </div>
+                <AccessRequestsAdmin />
+              </section>
+            ) : null}
+          </div>
         ) : null}
       </div>
       {deleteConnectorModal.open && (
@@ -1868,6 +2135,39 @@ export function Admin() {
                 Confirm
               </button>
             </div>
+          </div>
+        </div>
+      )}
+      {providerConnectModal.open && (
+        <div
+          className="modal-overlay"
+          role="presentation"
+          onClick={() => {
+            if (providerConnectModal.stage === "connecting" || providerConnectModal.stage === "testing") return;
+            setProviderConnectModal((prev) => ({ ...prev, open: false }));
+          }}
+        >
+          <div className="modal-card provider-connect-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className={`provider-connect-icon provider-connect-icon--${providerConnectModal.stage}`} aria-hidden="true">
+              {providerConnectModal.stage === "success" ? "✓" : providerConnectModal.stage === "error" ? "!" : "•"}
+            </div>
+            <h3>{providerConnectModal.title}</h3>
+            <p>{providerConnectModal.detail}</p>
+            {providerConnectModal.stage === "connecting" || providerConnectModal.stage === "testing" ? (
+              <p className="connector-type-hint" style={{ marginTop: 10 }}>
+                Please wait — this can take a few seconds.
+              </p>
+            ) : (
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => setProviderConnectModal((prev) => ({ ...prev, open: false }))}
+                >
+                  Close
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

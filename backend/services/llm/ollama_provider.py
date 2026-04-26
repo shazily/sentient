@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+"""Ollama-compatible servers: local, Docker, or Ollama Cloud. Model id is server-defined; do not infer transport from the string (e.g. a Gemini name here is still Ollama, not `provider_type=gemini`)."""
+
 import os
 from typing import Any
 import httpx

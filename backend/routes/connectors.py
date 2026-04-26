@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import json
-from datetime import datetime
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from datetime import date, datetime
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from rq.job import Job
 from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -24,7 +27,9 @@ from services.connector_access import (
     user_may_mutate_connector,
 )
 from services.connector_diagnostics import test_connector_connection
+from services.connector_templates import AV_TEMPLATES
 from services.ingestion import poll_connector, preview_connector_fetch, preview_connector_fetch_with_terms
+from services.market_analysis_run import run_trading_agents_job
 from services.queue import ingest_queue
 
 router = APIRouter(prefix="/api/connectors", tags=["connectors"])
@@ -46,6 +51,14 @@ def _connector_write_auth(request: Request, x_admin_token: str | None, admin: bo
         return
     if not user:
         raise HTTPException(status_code=401, detail="Sign in or use an admin token")
+
+
+def _actor_label(admin: bool, user: User | None) -> str:
+    if user and user.email:
+        return user.email
+    if admin:
+        return "instance_owner"
+    return "unknown_user"
 
 
 class ConnectorIn(BaseModel):
@@ -80,8 +93,24 @@ class ConnectorDeleteIn(BaseModel):
     reason: str | None = None
 
 
+class AnalysisRequest(BaseModel):
+    ticker: str
+    date: str = Field(default_factory=lambda: date.today().isoformat())
+    depth: str = "medium"
+    analysts: list[str] = Field(default_factory=lambda: ["market", "social", "news", "fundamentals"])
+    background: bool = False
+    quick_model: str | None = None
+    deep_model: str | None = None
+
+
 async def _get_connector(session: AsyncSession, connector_id: str) -> Connector | None:
     return await session.get(Connector, connector_id)
+
+
+@router.get("/templates")
+async def list_connector_templates():
+    """Pre-built REST connectors (Alpha Vantage, etc.) for Setup / Research."""
+    return {"templates": AV_TEMPLATES}
 
 
 @router.get("")
@@ -106,6 +135,29 @@ async def list_connectors(
         d = r.model_dump()
         d["signal_count"] = counts.get(r.id, 0)
         out.append(d)
+    return out
+
+
+@router.get("/{connector_id}")
+async def get_connector_detail(
+    request: Request,
+    connector_id: str,
+    session: AsyncSession = Depends(get_session),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    user: User | None = Depends(get_optional_user),
+):
+    """Return one connector (same shape as list rows, including signal_count)."""
+    connector = await _get_connector(session, connector_id)
+    if not connector:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    admin = admin_from_header(x_admin_token, _operator_token(request), user)
+    if user_auth_enabled() and not connector_row_visible(connector, admin, user):
+        raise HTTPException(status_code=403, detail="Not allowed to view this connector")
+    signal_count = int(
+        (await session.exec(select(func.count(Signal.id)).where(Signal.connector_id == connector_id))).one()
+    )
+    out = connector.model_dump()
+    out["signal_count"] = signal_count
     return out
 
 
@@ -150,7 +202,13 @@ async def create_connector(
         entity_id=connector.id,
         action="create",
         message=f"Created connector {connector.name}",
-        metadata={"connector_type": connector.connector_type, "endpoint": connector.endpoint, "owner_user_id": owner_id},
+        metadata={
+            "connector_type": connector.connector_type,
+            "endpoint": connector.endpoint,
+            "owner_user_id": owner_id,
+            "actor": _actor_label(admin, user),
+            "created_by_premium_user": bool(user and not admin),
+        },
     )
     await session.commit()
     await session.refresh(connector)
@@ -179,6 +237,16 @@ async def preview_connector_draft(
         return {
             "ok": False,
             "error": "Upload sources cannot be probed until file ingestion is available.",
+            "keyword_terms": payload.draft_keywords,
+            "fetched_total": 0,
+            "matched_count": 0,
+            "no_match_count": 0,
+            "items": [],
+        }
+    if payload.connector_type == "market_analysis":
+        return {
+            "ok": False,
+            "error": "Market analysis connectors have no HTTP preview — configure tickers in the endpoint field and use Analyse in Research.",
             "keyword_terms": payload.draft_keywords,
             "fetched_total": 0,
             "matched_count": 0,
@@ -406,6 +474,152 @@ async def poll(
     return result
 
 
+@router.post("/{connector_id}/analyse", status_code=202)
+async def run_market_analysis(
+    request: Request,
+    connector_id: str,
+    body: AnalysisRequest,
+    session: AsyncSession = Depends(get_session),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    user: User | None = Depends(get_optional_user),
+):
+    connector = await _get_connector(session, connector_id)
+    if not connector:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    admin = admin_from_header(x_admin_token, _operator_token(request), user)
+    if user_auth_enabled() and not user_may_mutate_connector(connector, admin, user):
+        raise HTTPException(status_code=403, detail="Not allowed to run analysis on this connector")
+    _connector_write_auth(request, x_admin_token, admin, user)
+
+    if connector.connector_type != "market_analysis":
+        raise HTTPException(
+            status_code=400,
+            detail="This endpoint requires a market_analysis connector",
+        )
+
+    q = ingest_queue()
+    if q is not None:
+        job = q.enqueue(
+            "workers.market.run_trading_agents",
+            connector.id,
+            body.ticker.strip().upper(),
+            body.date.strip(),
+            body.depth,
+            body.analysts,
+            (body.quick_model or "").strip() or None,
+            (body.deep_model or "").strip() or None,
+            job_timeout=600,
+        )
+        connector.last_polled_at = datetime.utcnow()
+        connector.last_poll_status = "queued"
+        connector.last_poll_message = f"Market analysis queued for {body.ticker.strip().upper()}"
+        session.add(connector)
+        audit_event(
+            session,
+            "connector",
+            "analyse_queued",
+            f"Queued market analysis for {connector.name}",
+            entity_id=connector.id,
+            metadata={"job_id": job.id, "ticker": body.ticker, "date": body.date},
+        )
+        await session.commit()
+        return JSONResponse(
+            {"job_id": job.id, "status": "queued", "ticker": body.ticker.strip().upper()},
+            status_code=202,
+        )
+
+    try:
+        out = await asyncio.to_thread(
+            run_trading_agents_job,
+            connector.id,
+            body.ticker.strip().upper(),
+            body.date.strip(),
+            body.depth,
+            body.analysts,
+            (body.quick_model or "").strip() or None,
+            (body.deep_model or "").strip() or None,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    audit_event(
+        session,
+        "connector",
+        "analyse_sync",
+        f"Completed market analysis for {connector.name}",
+        entity_id=connector.id,
+        metadata=out,
+    )
+    await session.commit()
+    return {
+        "job_id": None,
+        "status": "completed",
+        "ticker": body.ticker.strip().upper(),
+        **out,
+    }
+
+
+@router.get("/{connector_id}/analyse/status")
+async def market_analysis_job_status(
+    request: Request,
+    connector_id: str,
+    job_id: str = Query(..., min_length=1),
+    session: AsyncSession = Depends(get_session),
+    x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
+    user: User | None = Depends(get_optional_user),
+):
+    """Poll RQ job for POST /api/connectors/{id}/analyse (202)."""
+    connector = await _get_connector(session, connector_id)
+    if not connector:
+        raise HTTPException(status_code=404, detail="Connector not found")
+    admin = admin_from_header(x_admin_token, _operator_token(request), user)
+    if user_auth_enabled() and not user_may_mutate_connector(connector, admin, user):
+        raise HTTPException(status_code=403, detail="Not allowed")
+    _connector_write_auth(request, x_admin_token, admin, user)
+    if connector.connector_type != "market_analysis":
+        raise HTTPException(status_code=400, detail="This endpoint requires a market_analysis connector")
+
+    q = ingest_queue()
+    if q is None:
+        raise HTTPException(status_code=503, detail="Queue not available")
+
+    def _fetch() -> Job:
+        return Job.fetch(job_id, connection=q.connection)
+
+    try:
+        job = await asyncio.to_thread(_fetch)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Unknown job_id") from None
+
+    if job.args and len(job.args) > 0 and str(job.args[0]) != str(connector.id):
+        raise HTTPException(status_code=400, detail="job_id does not belong to this connector")
+
+    if job.is_finished:
+        sig_id: str | None = None
+        try:
+            rv = job.return_value()
+            if isinstance(rv, dict) and rv.get("signal_id"):
+                sig_id = str(rv["signal_id"])
+        except Exception:
+            pass
+        if not sig_id:
+            stmt = (
+                select(Signal)
+                .where(Signal.connector_id == connector.id)
+                .where(Signal.classification_framework == "market_analysis")
+                .order_by(Signal.fetched_at.desc())
+            )
+            row = (await session.exec(stmt)).first()
+            sig_id = row.id if row else None
+        return {"status": "complete", "signal_id": sig_id}
+    if job.is_failed:
+        err = job.exc_info
+        if isinstance(err, (list, tuple)) and err:
+            err = err[-1]
+        return {"status": "failed", "error": str(err or "job failed")}
+    return {"status": "running"}
+
+
 @router.post("/{connector_id}/test")
 async def test_connector(
     request: Request,
@@ -497,11 +711,20 @@ async def fetch_preview(
     request: Request,
     connector_id: str,
     limit: int = 50,
+    include_all: bool = False,
+    raw_fetch: bool = False,
+    match_terms: list[str] = Query(default=[]),
     session: AsyncSession = Depends(get_session),
     x_admin_token: str | None = Header(default=None, alias="x-admin-token"),
     user: User | None = Depends(get_optional_user),
 ):
-    """Live fetch + keyword filter for UI (nothing persisted)."""
+    """Live fetch + optional keyword filter for UI (nothing persisted).
+
+    Default: match against **connector ingest keywords** in the DB.
+
+    - ``raw_fetch=1``: ignore DB keywords; show all rows (Feed Sources raw preview).
+    - ``match_terms=...`` (repeatable): match against these strings only (Topic Rules session filters).
+    """
     connector = await _get_connector(session, connector_id)
     if not connector:
         return {"error": "Connector not found"}
@@ -509,4 +732,22 @@ async def fetch_preview(
     if user_auth_enabled() and not connector_row_visible(connector, admin, user):
         raise HTTPException(status_code=403, detail="Not allowed to view this connector")
     cap = max(1, min(limit, 100))
-    return await preview_connector_fetch(session, connector, item_limit=cap)
+    if raw_fetch:
+        payload = await preview_connector_fetch_with_terms(
+            connector, [], item_limit=cap, include_unmatched=include_all
+        )
+    elif match_terms:
+        cleaned = [t.strip() for t in match_terms if t and str(t).strip()]
+        payload = await preview_connector_fetch_with_terms(
+            connector, cleaned, item_limit=cap, include_unmatched=include_all
+        )
+    else:
+        payload = await preview_connector_fetch(session, connector, item_limit=cap, include_unmatched=include_all)
+    return JSONResponse(
+        payload,
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )

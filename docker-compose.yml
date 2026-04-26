@@ -1,91 +1,196 @@
+# Full SENTIENT MVP stack: Postgres, Redis, n8n, Qdrant, API, RQ worker, and web UI.
+# Ollama runs on the host (Windows); set OLLAMA_URL=http://host.docker.internal:11434 in `.env` for api/worker.
+# Cold start: copy `.env.example` to `.env`, set POSTGRES_PASSWORD, SECRET_KEY, ENCRYPTION_KEY,
+# N8N_USER, N8N_PASSWORD, and INGEST_WEBHOOK_SECRET (same value must be available to n8n).
+# Then: `docker compose up -d --build` and pull Ollama models (see README / Definition of Done).
+
+name: sentient-mvp
+
+volumes:
+  postgres_data:
+  redis_data:
+  n8n_data:
+  qdrant_data:
+  # ollama_data:  # reserved if you re-enable the in-compose Ollama service
+
+networks:
+  mvp_net:
+    driver: bridge
+
 services:
   db:
     image: postgres:16-alpine
-    command: ["postgres", "-p", "55435"]
     environment:
       POSTGRES_DB: sentient
       POSTGRES_USER: sentient
-      # Default matches historical MVP compose; override in `.env` for anything beyond local dev.
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentient_dev}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
     ports:
-      - "55435:55435"
+      - "${MVP_POSTGRES_PUBLISH_PORT:-55435}:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U sentient -d sentient -p 55435"]
+      test: ["CMD-SHELL", "pg_isready -U sentient -d sentient -p 5432"]
       interval: 5s
       timeout: 3s
-      retries: 20
+      retries: 25
+    networks: [mvp_net]
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "${MVP_REDIS_PUBLISH_PORT:-6381}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [mvp_net]
+
+  n8n:
+    build:
+      context: .
+      dockerfile: n8n/Dockerfile
+    ports:
+      - "${MVP_N8N_PUBLISH_PORT:-5678}:5678"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n_workflows:/files/workflows:ro
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD:-changeme}
+      # Public base URL n8n uses when registering production webhooks (browser / external callers).
+      WEBHOOK_URL: ${N8N_WEBHOOK_URL:-http://localhost:5678}
+      INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider -T 5 http://127.0.0.1:5678/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+    networks: [mvp_net]
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.1
+    ports:
+      - "${MVP_QDRANT_PUBLISH_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && head -n 12 <&3 | grep -q \"200\"'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 15s
+    networks: [mvp_net]
+
+  # Ollama on host (native Windows): use OLLAMA_URL=http://host.docker.internal:11434 — avoids binding host port 11434.
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: sentient-ollama-1
+  #   ports:
+  #     - "${MVP_OLLAMA_PUBLISH_PORT:-11434}:11434"
+  #   volumes:
+  #     - ollama_data:/root/.ollama
+  #   healthcheck:
+  #     test: ["CMD", "ollama", "list"]
+  #     interval: 15s
+  #     timeout: 10s
+  #     retries: 5
+  #     start_period: 20s
+  #   networks: [mvp_net]
+
   api:
     build: ./backend
     environment:
-      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:55435/sentient
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:5432/sentient
       SECRET_KEY: ${SECRET_KEY}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-      # Owner Setup login (see .env.example). When set without ADMIN_TOKEN, /setup requires this username/password.
       OPERATOR_USERNAME: ${OPERATOR_USERNAME:-}
       OPERATOR_PASSWORD: ${OPERATOR_PASSWORD:-}
       OPERATOR_PASSWORD_HASH: ${OPERATOR_PASSWORD_HASH:-}
-      FRONTEND_URL: http://localhost:5174
-      REDIS_URL: ${REDIS_URL:-}
-      QDRANT_URL: ${QDRANT_URL:-}
-      OLLAMA_URL: ${OLLAMA_URL:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5174}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost:5174}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY:-}
       INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
-      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-http://n8n:5678/webhook/rss-ingest}
       N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
       N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
       N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
       N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
       AUTO_POLL_ENABLED: ${AUTO_POLL_ENABLED:-1}
       AUTO_POLL_TICK_SECONDS: ${AUTO_POLL_TICK_SECONDS:-120}
-      # Defaults: Setup is gated; sign in at /setup/login (seed admin below). Override with USER_AUTH_ENABLED=0 to disable accounts.
+      MARKET_ANALYSIS_QUICK_MODEL: ${MARKET_ANALYSIS_QUICK_MODEL:-}
+      MARKET_ANALYSIS_TIMEOUT_SECONDS: ${MARKET_ANALYSIS_TIMEOUT_SECONDS:-600}
       USER_AUTH_ENABLED: ${USER_AUTH_ENABLED:-1}
       MVP_SEED_ADMIN_EMAIL: ${MVP_SEED_ADMIN_EMAIL:-admin@mvp.local}
-      # Set in `.env` for a first-boot admin; leave unset to skip seeding (see README).
       MVP_SEED_ADMIN_PASSWORD: ${MVP_SEED_ADMIN_PASSWORD:-}
       MVP_SEED_ADMIN_ROTATE_PASSWORD: ${MVP_SEED_ADMIN_ROTATE_PASSWORD:-}
       MVP_AUTH_LOCAL_EMAIL_DOMAIN: ${MVP_AUTH_LOCAL_EMAIL_DOMAIN:-}
       MVP_ALLOW_OPEN_SETUP: ${MVP_ALLOW_OPEN_SETUP:-}
-      # Google Sheet row append: Apps Script web app URL (POST JSON). See .env.example.
-      ACCESS_REQUEST_SHEET_WEBHOOK_URL: ${ACCESS_REQUEST_SHEET_WEBHOOK_URL:-}
-      ACCESS_REQUEST_SHEET_WEBHOOK_SECRET: ${ACCESS_REQUEST_SHEET_WEBHOOK_SECRET:-}
     ports:
-      - "3066:8000"
-    depends_on:
-      db:
-        condition: service_healthy
-
-  # Optional async poll → n8n (host 6381 avoids common 6379 conflicts). Enable: docker compose --profile async up -d
-  redis:
-    profiles: ["async"]
-    image: redis:7-alpine
-    command: redis-server --appendonly yes
-    ports:
-      - "6381:6379"
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      retries: 5
-
-  worker:
-    profiles: ["async"]
-    build: ./backend
-    environment:
-      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:55435/sentient
-      REDIS_URL: redis://redis:6379/0
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-}
-      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
-      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
-      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
-      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
-    command: ["rq", "worker", "--url", "redis://redis:6379/0", "ingest"]
+      - "${MVP_API_PUBLISH_PORT:-3066}:8000"
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
+    networks: [mvp_net]
 
-  # Production UI: `npm run build` + nginx (not Vite dev). Deploy with scripts/deploy-stack.ps1 so CACHEBUST refreshes the bundle.
+  worker:
+    build: ./backend
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sentient:${POSTGRES_PASSWORD:-sentient_dev}@db:5432/sentient
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY:-}
+      INGEST_WEBHOOK_SECRET: ${INGEST_WEBHOOK_SECRET:-}
+      N8N_WEBHOOK_RSS: ${N8N_WEBHOOK_RSS:-http://n8n:5678/webhook/rss-ingest}
+      N8N_WEBHOOK_REST: ${N8N_WEBHOOK_REST:-}
+      N8N_WEBHOOK_OPENDATA: ${N8N_WEBHOOK_OPENDATA:-}
+      N8N_WEBHOOK_SCRAPER: ${N8N_WEBHOOK_SCRAPER:-}
+      N8N_WEBHOOK_UPLOAD: ${N8N_WEBHOOK_UPLOAD:-}
+    # Ingest + Research UI market analysis (MCP); scale workers: `docker compose up -d --scale worker=N`
+    command: ["rq", "worker", "--url", "redis://redis:6379/0", "ingest", "market_mcp"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f '[r]q worker' >/dev/null || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 6
+      start_period: 45s
+    networks: [mvp_net]
+
   web:
     build:
       context: ./frontend
@@ -94,12 +199,21 @@ services:
         CACHEBUST: ${CACHEBUST:-0}
         VITE_APP_VERSION: ${VITE_APP_VERSION:-1.1.0}
         VITE_SHOW_SETUP_ENTRY: ${VITE_SHOW_SETUP_ENTRY:-true}
-        VITE_LINKEDIN_URL: ${VITE_LINKEDIN_URL:-}
-        VITE_SITE_CREDIT: ${VITE_SITE_CREDIT:-}
-        # Utterances blog comments: GitHub owner/repo (Issues enabled). Example: myorg/sentient-blog-comments
+        VITE_LINKEDIN_URL: ${VITE_LINKEDIN_URL:-https://www.linkedin.com/in/shazilymunawar/}
+        VITE_SITE_CREDIT: ${VITE_SITE_CREDIT:-Developed by Shazily Munawar}
         VITE_UTTERANCES_REPO: ${VITE_UTTERANCES_REPO:-}
         VITE_BLOG_AUTHOR_NAME: ${VITE_BLOG_AUTHOR_NAME:-}
+        # Stored on provider rows; API reaches Ollama at this host from inside the compose network.
+        VITE_OLLAMA_BASE_URL: ${VITE_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     ports:
-      - "5174:80"
+      - "${MVP_WEB_PUBLISH_PORT:-5174}:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [mvp_net]

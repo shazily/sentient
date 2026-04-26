@@ -10,7 +10,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from database import get_session
 from models import ChatMessage, ChatSession, Connector, Signal, User
-from security.user_auth import get_optional_user, user_auth_enabled
+from security.user_auth import get_optional_user, user_auth_enabled, user_has_active_premium
 from services.chat_service import build_message, respond_with_signals, _norm_signal_id, _parse_matched_keywords_json
 from services.llm.factory import load_active_provider
 
@@ -137,6 +137,8 @@ class ChatIn(BaseModel):
     content: str
     connector_ids: list[str] = []
     pinned_articles: list[PinnedArticleIn] = []
+    # When set (including []), retrieval scope filtering uses this list instead of connector ingest keywords.
+    research_topic_terms: list[str] | None = None
     # Optional composer modes (UI may send; retrieval path unchanged until wired).
     use_signals: bool = True
     fetch_live: bool = False
@@ -156,13 +158,7 @@ async def send_message(
         return {"error": "Session not found"}
     _assert_session_access(row, user, request)
     provider, model = await load_active_provider(session)
-    if (
-        user
-        and (user.subscription_tier or "").strip().lower() == "paid"
-        and provider
-        and model
-        and (user.preferred_chat_model or "").strip()
-    ):
+    if user and user_has_active_premium(user) and provider and model and (user.preferred_chat_model or "").strip():
         pref = (user.preferred_chat_model or "").strip()
         provider.model = pref
         model = pref
@@ -174,6 +170,7 @@ async def send_message(
         query=payload.content,
         connector_ids=payload.connector_ids,
         pinned_articles=pins or None,
+        research_topic_terms=payload.research_topic_terms,
     )
 
     hit_by_sid: dict[str, dict] = {}

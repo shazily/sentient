@@ -98,6 +98,7 @@ async def health(session: AsyncSession = Depends(get_session)):
         "db": "connected",
         "active_provider": provider.name if provider else None,
         "active_model": provider.active_model if provider else None,
+        "alpha_vantage_configured": bool((os.getenv("ALPHA_VANTAGE_API_KEY") or "").strip()),
         "admin_auth_required": bool(os.getenv("ADMIN_TOKEN", "").strip()),
         "operator_login_enabled": operator_login_configured(),
         "user_auth_enabled": user_auth_enabled(),

@@ -16,3 +16,14 @@ PyJWT==2.10.1
 redis==5.2.1
 rq==2.1.0
 qdrant-client==1.12.1
+
+# Optional TradingAgents + LangGraph stack for market analysis (Python >= 3.12). The Docker image installs
+# `requirements-market.txt` in addition to this file.
+
+# Sentient MCP market analysis (LangGraph + Alpha Vantage MCP)
+langchain-mcp-adapters>=0.1.0
+langgraph>=0.2.0
+langchain-openai>=0.1.0
+langchain-anthropic>=0.1.0
+langchain-ollama>=0.1.0
+langchain-google-genai>=2.0.0

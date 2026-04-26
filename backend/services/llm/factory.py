@@ -1,5 +1,13 @@
 from __future__ import annotations
 
+"""
+Active LLM wiring. Routing is by **provider_type** (DB), not by model name string.
+
+- ollama / local_ollama / cloud_ollama: Ollama HTTP API (local or ollama.com). `active_model`
+  is any tag that server returns (e.g. Llama, Qwen, or vendor bundles such as Google Gemini
+  on Ollama Cloud). Still `OllamaProvider` + ChatOllama, not the Google Generative Language API.
+- gemini: Google AI (GeminiProvider + API key) — this is the only path that uses google-genai.
+"""
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
